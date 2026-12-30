@@ -142,6 +142,11 @@ before applying changes, and report any unresolved or invalid rows. Keep
 collection data independent of this export format so additional adapters can
 be added later.
 
+For incremental entry, also provide a name search against Scryfall's documented
+card search API, let the user choose a specific printing, and add the requested
+quantity to the existing collection entry. Search results should be capped;
+collection quantities and condition/finish details remain local.
+
 ## Technical outline
 
 - **UI:** React + TypeScript; accessible, responsive screens and explicit
@@ -295,15 +300,60 @@ be added later.
 - **Exit:** suggestions are reproducible, constrained by inventory, and
   explain why each card was suggested.
 
+### Phase 3 implementation — 2026-12-29
+
+- Added local analysis for saved decks using direct Oracle Tag joins. Coverage
+  reports tagged copies over commander-plus-mainboard copies; tags may overlap
+  and are not compared to a universal ideal.
+- Added candidate constraints for remaining owned quantity, commander color
+  identity, Scryfall Commander legality, and cards already present in the deck.
+  Recommendations are limited to the top three candidates per mainboard line.
+  Basic lands may be suggested more than once, bounded by remaining copies.
+- Ranked candidates by explicit user-prioritized tags, shared tags with the
+  proposed cut, mana-value distance, available quantity, then name. The UI
+  shows the contributing Tagger weight categories and plain-language reasons,
+  not an invented probability or power score.
+- Added UI controls for tag priorities, selecting and dismissing suggestions,
+  removing selected swaps, restoring dismissed suggestions, and copying a
+  non-destructive updated decklist preview. Selected additions cannot exceed
+  available copies; the saved deck is unchanged.
+- Validation passed: 9 frontend tests, TypeScript production build, Rust
+  formatting, and 10 native tests (2 live-network tests ignored). Recommendation
+  constraints and ranking were verified with a database fixture. The Tauri
+  development target compiled and launched under WSL.
+- **Phase 3 status:** explainable local recommendations and export are
+  implemented. A populated native-window end-to-end run and Windows packaging
+  remain unverified; Moxfield URL import remains deferred pending a documented,
+  supported route.
+
 ### Phase 4 — Usability and release
 
 - Improve import error handling, accessibility, empty/loading states, and
   database backup/export.
+- Add individual collection entry: search Scryfall by card name, select a
+  printing, and add its quantity without replacing copies already owned.
 - Test install/update behavior and package for the selected platforms.
 - Add further collection formats or advanced preference controls based on
   actual user feedback.
 - **Exit:** documented installation and a tested end-to-end workflow for the
   agreed platforms.
+
+### Phase 4 implementation increment — Individual collection entry (2026-12-30)
+
+- Added a collection-panel name search using Scryfall card search, with up to
+  20 recent printing results per query. Returned printing records are cached
+  locally so a selected result can be added to the existing collection workflow.
+- Added quantity, condition, language, and foil fields. Saving always uses
+  additive quantity mode, so adding a new copy cannot replace copies already
+  recorded for that printing and finish/condition/language combination.
+- Only the card-name search is sent to Scryfall; collection quantity and
+  condition/finish details remain local. No database migration was needed.
+- Validation passed: 9 frontend tests, TypeScript production build, Rust
+  formatting, and 11 native tests (3 live-network tests ignored by default).
+  The new search-and-cache integration test passed against Scryfall's live
+  search endpoint, and the updated Tauri app compiled and launched under WSL.
+- **Increment status:** individual card search/add is implemented; the
+  remaining Phase 4 usability and release work is still planned.
 
 ## Risks and mitigations
 

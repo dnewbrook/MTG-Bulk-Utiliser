@@ -13,6 +13,14 @@ import {
   type DeckResolvedCard,
   parseDecklist,
 } from "./lib/deck-import";
+import {
+  buildUpdatedDecklist,
+  canSelectSwap,
+  recommendationKey,
+  type RecommendationData,
+  type SavedDeck,
+  type SwapRecommendation,
+} from "./lib/recommendations";
 
 interface AppStatus {
   oracleCardCount: number;
@@ -53,22 +61,18 @@ interface ResolveResponse {
   notFoundRowIds: string[];
 }
 
+interface CollectionSearchResult {
+  scryfallId: string;
+  oracleId: string;
+  name: string;
+  setCode: string;
+  collectorNumber: string;
+}
+
 interface ImportSummary {
   importedEntries: number;
   importedCopies: number;
   mode: string;
-}
-
-interface SavedDeckEntry extends Omit<DeckResolvedCard, "rowId"> {
-  entryOrder: number;
-  section: "commander" | "mainboard" | "sideboard";
-  quantity: number;
-}
-
-interface SavedDeck {
-  deckId: number;
-  name: string;
-  entries: SavedDeckEntry[];
 }
 
 interface DeckResolveResponse {
@@ -85,6 +89,25 @@ function formatIdentity(identity: string[]): string {
     identity.includes(color),
   );
   return colors.length > 0 ? colors.join("") : "Colorless";
+}
+
+function recommendationReason(recommendation: SwapRecommendation): string {
+  const reasons: string[] = [];
+  if (recommendation.sharedTags.length > 0) {
+    reasons.push(
+      `Keeps ${recommendation.sharedTags
+        .map((tag) => `${tag.label} (${tag.weight})`)
+        .join(", ")} role`,
+    );
+  }
+  if (recommendation.priorityTags.length > 0) {
+    reasons.push(
+      `matches priority tag${recommendation.priorityTags.length === 1 ? "" : "s"}: ${recommendation.priorityTags
+        .map((tag) => tag.label)
+        .join(", ")}`,
+    );
+  }
+  return `${reasons.join("; ")}.`;
 }
 
 function formatUpdatedAt(value: string | null): string {
@@ -124,19 +147,45 @@ function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [collection, setCollection] = useState<CollectionItem[]>([]);
+  const [collectionSearchTerm, setCollectionSearchTerm] = useState("");
+  const [collectionSearchResults, setCollectionSearchResults] = useState<
+    CollectionSearchResult[]
+  >([]);
+  const [selectedCollectionCard, setSelectedCollectionCard] =
+    useState<CollectionSearchResult | null>(null);
+  const [collectionSearchAttempted, setCollectionSearchAttempted] =
+    useState(false);
+  const [singleAddQuantity, setSingleAddQuantity] = useState("1");
+  const [singleAddFoil, setSingleAddFoil] = useState(false);
+  const [singleAddCondition, setSingleAddCondition] = useState("Near Mint");
+  const [singleAddLanguage, setSingleAddLanguage] = useState("English");
   const [decks, setDecks] = useState<SavedDeck[]>([]);
   const [deckRows, setDeckRows] = useState<DeckDraftRow[]>([]);
   const [deckText, setDeckText] = useState("");
   const [deckName, setDeckName] = useState("New Commander Deck");
   const [deckErrors, setDeckErrors] = useState<string[]>([]);
   const [selectedDeckId, setSelectedDeckId] = useState<number | null>(null);
+  const [analysis, setAnalysis] = useState<RecommendationData | null>(null);
+  const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [analysisError, setAnalysisError] = useState("");
+  const [priorityTagIds, setPriorityTagIds] = useState<string[]>([]);
+  const [selectedSwaps, setSelectedSwaps] = useState<SwapRecommendation[]>([]);
+  const [dismissedRecommendationKeys, setDismissedRecommendationKeys] =
+    useState<string[]>([]);
   const [rows, setRows] = useState<CollectionDraftRow[]>([]);
   const [fileErrors, setFileErrors] = useState<string[]>([]);
   const [fileName, setFileName] = useState("");
   const [quantityMode, setQuantityMode] = useState<"set" | "add">("set");
   const [isLoading, setIsLoading] = useState(true);
   const [activeTask, setActiveTask] = useState<
-    "sync" | "resolve" | "import" | "deck-resolve" | "deck-save" | null
+    | "sync"
+    | "resolve"
+    | "import"
+    | "deck-resolve"
+    | "deck-save"
+    | "collection-search"
+    | "collection-add"
+    | null
   >(null);
   const [runtimeAvailable] = useState(isTauri());
   const [error, setError] = useState("");
@@ -162,6 +211,22 @@ function App() {
   );
   const unresolvedDeckCount = validDeckRows.length - resolvedDeckRows.length;
   const selectedDeck = decks.find((deck) => deck.deckId === selectedDeckId);
+  const visibleRecommendations = useMemo(
+    () =>
+      (analysis?.recommendations ?? []).filter(
+        (recommendation) =>
+          !dismissedRecommendationKeys.includes(
+            recommendationKey(recommendation),
+          ),
+      ),
+    [analysis, dismissedRecommendationKeys],
+  );
+  const updatedDecklist = useMemo(() => {
+    if (!selectedDeck || selectedSwaps.length === 0) {
+      return "";
+    }
+    return buildUpdatedDecklist(selectedDeck.entries, selectedSwaps);
+  }, [selectedDeck, selectedSwaps]);
   const selectedDeckSummary = useMemo(() => {
     if (!selectedDeck) {
       return null;
@@ -228,6 +293,60 @@ function App() {
       })
       .finally(() => setIsLoading(false));
   }, [runtimeAvailable]);
+
+  useEffect(() => {
+    if (!runtimeAvailable || selectedDeckId === null) {
+      setAnalysis(null);
+      setAnalysisLoading(false);
+      setAnalysisError("");
+      return;
+    }
+
+    let active = true;
+    setAnalysis(null);
+    setAnalysisLoading(true);
+    setAnalysisError("");
+    invoke<RecommendationData>("get_deck_recommendations", {
+      deckId: selectedDeckId,
+      priorityTagIds,
+    })
+      .then((result) => {
+        if (active) {
+          setAnalysis(result);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          setAnalysisError(messageFromError(cause));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setAnalysisLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    priorityTagIds,
+    runtimeAvailable,
+    selectedDeckId,
+    status?.collectionCopyCount,
+    status?.lastTagDataUpdate,
+    status?.oracleTagCount,
+  ]);
+
+  useEffect(() => {
+    setSelectedSwaps([]);
+    setDismissedRecommendationKeys([]);
+  }, [
+    collection,
+    selectedDeckId,
+    status?.lastTagDataUpdate,
+    status?.oracleTagCount,
+  ]);
 
   async function handleSync() {
     setActiveTask("sync");
@@ -363,6 +482,86 @@ function App() {
       if (fileInput.current) {
         fileInput.current.value = "";
       }
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleCollectionSearch() {
+    const searchTerm = collectionSearchTerm.trim();
+    if (searchTerm.length < 2) {
+      setError("Enter at least two characters to search for a card.");
+      return;
+    }
+    setActiveTask("collection-search");
+    setError("");
+    setNotice("");
+    setCollectionSearchResults([]);
+    setSelectedCollectionCard(null);
+    setCollectionSearchAttempted(false);
+    try {
+      const results = await invoke<CollectionSearchResult[]>(
+        "search_collection_cards",
+        { searchTerm },
+      );
+      setCollectionSearchResults(results);
+      setCollectionSearchAttempted(true);
+      if (results.length > 0) {
+        setNotice(
+          `Found ${results.length} printing${results.length === 1 ? "" : "s"}. Select the one you own.`,
+        );
+      }
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleSingleCardAdd() {
+    if (!selectedCollectionCard) {
+      setError("Search for and select a card printing before adding it.");
+      return;
+    }
+    const quantity = Number(singleAddQuantity);
+    if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+      setError("Quantity must be a positive whole number.");
+      return;
+    }
+    setActiveTask("collection-add");
+    setError("");
+    setNotice("");
+    try {
+      const result = await invoke<ImportSummary>("import_collection_rows", {
+        rows: [
+          {
+            scryfallId: selectedCollectionCard.scryfallId,
+            oracleId: selectedCollectionCard.oracleId,
+            name: selectedCollectionCard.name,
+            setCode: selectedCollectionCard.setCode,
+            collectorNumber: selectedCollectionCard.collectorNumber,
+            quantity,
+            foil: singleAddFoil,
+            condition: singleAddCondition,
+            language: singleAddLanguage,
+            proxy: false,
+            altered: false,
+            signed: false,
+            misprint: false,
+            purchasePrice: null,
+            purchasePriceCurrency: null,
+            added: null,
+          },
+        ],
+        mode: "add",
+      });
+      await refreshData();
+      setSingleAddQuantity("1");
+      setNotice(
+        `Added ${result.importedCopies.toLocaleString()} ${singleAddFoil ? "foil " : ""}cop${result.importedCopies === 1 ? "y" : "ies"} of ${selectedCollectionCard.name} to your collection.`,
+      );
     } catch (cause) {
       setError(messageFromError(cause));
     } finally {
@@ -522,6 +721,8 @@ function App() {
           entries,
         },
       });
+      setSelectedSwaps([]);
+      setDismissedRecommendationKeys([]);
       await refreshData();
       setSelectedDeckId(deckId);
       setDeckRows([]);
@@ -533,6 +734,57 @@ function App() {
       setError(messageFromError(cause));
     } finally {
       setActiveTask(null);
+    }
+  }
+
+  function toggleSwap(recommendation: SwapRecommendation) {
+    const key = recommendationKey(recommendation);
+    setSelectedSwaps((current) => {
+      if (current.some((item) => recommendationKey(item) === key)) {
+        return current.filter((item) => recommendationKey(item) !== key);
+      }
+      if (!canSelectSwap(recommendation, current)) {
+        return current;
+      }
+      return [...current, recommendation];
+    });
+  }
+
+  function dismissRecommendation(recommendation: SwapRecommendation) {
+    const key = recommendationKey(recommendation);
+    setDismissedRecommendationKeys((current) =>
+      current.includes(key) ? current : [...current, key],
+    );
+    setSelectedSwaps((current) =>
+      current.filter((item) => recommendationKey(item) !== key),
+    );
+  }
+
+  function selectDeck(deckId: number) {
+    setSelectedSwaps([]);
+    setDismissedRecommendationKeys([]);
+    if (deckId !== selectedDeckId) {
+      setAnalysis(null);
+    }
+    setSelectedDeckId(deckId);
+  }
+
+  async function copyUpdatedDecklist() {
+    if (!selectedDeck || selectedSwaps.length === 0) {
+      setError("Select at least one swap before exporting.");
+      return;
+    }
+    if (!navigator.clipboard?.writeText) {
+      setError("Clipboard access is unavailable; copy the generated list below.");
+      return;
+    }
+    setError("");
+    setNotice("");
+    try {
+      await navigator.clipboard.writeText(updatedDecklist);
+      setNotice("Updated decklist copied. Your saved deck was not changed.");
+    } catch (cause) {
+      setError(`Could not copy the updated decklist: ${messageFromError(cause)}`);
     }
   }
 
@@ -555,14 +807,14 @@ function App() {
       <main className="page-content">
         <section className="intro">
           <div>
-            <p className="eyebrow">PHASE 2 · DECK IMPORT</p>
-            <h2>Bring a deck into view.</h2>
+            <p className="eyebrow">PHASE 3 · SWAP SUGGESTIONS</p>
+            <h2>Find swaps you can explain.</h2>
             <p className="intro-copy">
-              Paste a Commander list, review card identity and color checks,
-              then compare it with your local collection.
+              Compare saved decks with cards you own using Scryfall functional
+              tags, commander rules, and the roles you prioritize.
             </p>
           </div>
-          <div className="phase-pill"><span>02</span> Deck import</div>
+          <div className="phase-pill"><span>03</span> Swap analysis</div>
         </section>
 
         {error && <div className="alert alert-error" role="alert">{error}</div>}
@@ -896,7 +1148,7 @@ function App() {
                   <button
                     key={deck.deckId}
                     className={`deck-picker-button ${deck.deckId === selectedDeckId ? "is-selected" : ""}`}
-                    onClick={() => setSelectedDeckId(deck.deckId)}
+                    onClick={() => selectDeck(deck.deckId)}
                     type="button"
                   >
                     {deck.name}
@@ -982,9 +1234,247 @@ function App() {
           )}
         </section>
 
-        <section className="panel import-panel" aria-labelledby="import-title">
+        <section
+          className="panel recommendation-panel"
+          aria-labelledby="recommendations-title"
+        >
           <div className="section-heading">
             <div className="section-number">3</div>
+            <div>
+              <p className="eyebrow">EXPLAINABLE SWAPS</p>
+              <h3 id="recommendations-title">Owned-card suggestions</h3>
+            </div>
+          </div>
+          <p className="section-copy">
+            Suggestions preserve tagged roles or match tags you prioritize.
+            Review and select swaps yourself; the saved deck is never edited.
+          </p>
+          {!selectedDeck ? (
+            <div className="empty-state">
+              <h4>Save a deck to find swaps</h4>
+              <p>Recommendations use your saved deck and local collection.</p>
+            </div>
+          ) : analysisLoading && !analysis ? (
+            <div className="empty-state">
+              <h4>Analyzing the deck</h4>
+              <p>Comparing functional tags with cards in your collection.</p>
+            </div>
+          ) : analysisError ? (
+            <div className="alert alert-error" role="alert">{analysisError}</div>
+          ) : analysis && analysis.functionalTags.length === 0 ? (
+            <div className="alert alert-info" role="status">
+              Download Scryfall card and Oracle Tag data before requesting
+              functional-role suggestions.
+            </div>
+          ) : analysis ? (
+            <>
+              <div className="priority-selector">
+                <label className="field-label" htmlFor="priority-tags">
+                  Tags to prioritize
+                </label>
+                <select
+                  id="priority-tags"
+                  className="tag-select"
+                  multiple
+                  size={5}
+                  value={priorityTagIds}
+                  onChange={(event) =>
+                    setPriorityTagIds(
+                      Array.from(
+                        event.currentTarget.selectedOptions,
+                        (option) => option.value,
+                      ),
+                    )
+                  }
+                >
+                  {analysis.functionalTags.map((tag) => (
+                    <option key={tag.tagId} value={tag.tagId}>
+                      {tag.label} ({tag.cardCount} tagged cards)
+                    </option>
+                  ))}
+                </select>
+                <p className="helper-text">
+                  Use Ctrl/Command to select more than one tag. Only the tags
+                  you choose count as priority roles.
+                </p>
+              </div>
+
+              <div className="coverage-panel">
+                <div className="preview-heading">
+                  <div>
+                    <h4>Current tag coverage</h4>
+                    <p>
+                      Direct Oracle Tag matches across {analysis.totalDeckCopies}
+                      {" "}commander and mainboard copies. Tags overlap.
+                    </p>
+                  </div>
+                </div>
+                {analysis.tagCoverage.length === 0 ? (
+                  <p className="empty-copy">No Oracle Tags are linked to this deck yet.</p>
+                ) : (
+                  <div className="coverage-grid">
+                    {analysis.tagCoverage.slice(0, 12).map((tag) => {
+                      const percentage =
+                        tag.totalDeckCopies > 0
+                          ? Math.round(
+                              (tag.taggedCopies / tag.totalDeckCopies) * 100,
+                            )
+                          : 0;
+                      return (
+                        <div className="coverage-row" key={tag.tagId}>
+                          <span>{tag.label}</span>
+                          <strong>
+                            {tag.taggedCopies}/{tag.totalDeckCopies} · {percentage}%
+                          </strong>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {analysisLoading && (
+                <p className="helper-text" role="status">Updating suggestions…</p>
+              )}
+              {analysis.recommendations.length === 0 ? (
+                <div className="empty-state">
+                  <h4>No matching owned cards found</h4>
+                  <p>
+                    Try prioritizing a tag, or check that your collection and
+                    Scryfall tag data are available.
+                  </p>
+                </div>
+              ) : visibleRecommendations.length === 0 ? (
+                <div className="empty-state">
+                  <h4>All suggestions dismissed</h4>
+                  <button
+                    className="button button-secondary"
+                    onClick={() => setDismissedRecommendationKeys([])}
+                    type="button"
+                  >
+                    Restore suggestions
+                  </button>
+                </div>
+              ) : (
+                <div className="recommendation-list">
+                  {visibleRecommendations.map((recommendation) => {
+                    const key = recommendationKey(recommendation);
+                    const isSelected = selectedSwaps.some(
+                      (item) => recommendationKey(item) === key,
+                    );
+                    const isSelectable =
+                      isSelected ||
+                      canSelectSwap(recommendation, selectedSwaps);
+                    return (
+                      <article className="recommendation-card" key={key}>
+                        <label className="recommendation-select">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            disabled={!isSelectable}
+                            onChange={() => toggleSwap(recommendation)}
+                          />
+                          <span className="recommendation-pair">
+                            <strong>{recommendation.cutName}</strong>
+                            <span aria-hidden="true">→</span>
+                            <strong>{recommendation.addName}</strong>
+                          </span>
+                        </label>
+                        <p className="recommendation-reason">
+                          {recommendationReason(recommendation)}
+                        </p>
+                        <p className="recommendation-details">
+                          {recommendation.availableCopies.toLocaleString()}
+                          {" "}owned copies available
+                          {recommendation.cutManaValue !== null &&
+                            recommendation.addManaValue !== null &&
+                            ` · mana value ${recommendation.cutManaValue} → ${recommendation.addManaValue}`}
+                          {recommendation.basicLand &&
+                            " · basic lands may be selected more than once"}
+                        </p>
+                        <div className="recommendation-tags">
+                          {recommendation.sharedTags.map((tag) => (
+                            <span className="tag-chip" key={`shared-${tag.tagId}`}>
+                              Shared: {tag.label} · {tag.weight}
+                            </span>
+                          ))}
+                          {recommendation.priorityTags
+                            .filter(
+                              (tag) =>
+                                !recommendation.sharedTags.some(
+                                  (shared) => shared.tagId === tag.tagId,
+                                ),
+                            )
+                            .map((tag) => (
+                              <span
+                                className="tag-chip tag-chip-priority"
+                                key={`priority-${tag.tagId}`}
+                              >
+                                Priority: {tag.label} · {tag.weight}
+                              </span>
+                            ))}
+                        </div>
+                        <button
+                          className="button button-quiet dismiss-button"
+                          onClick={() => dismissRecommendation(recommendation)}
+                          type="button"
+                        >
+                          Dismiss
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              {selectedSwaps.length > 0 && (
+                <div className="selected-swaps">
+                  <div className="preview-heading">
+                    <div>
+                      <h4>Selected swaps ({selectedSwaps.length})</h4>
+                      <p>Export a copy to review; your saved deck remains unchanged.</p>
+                    </div>
+                    <button
+                      className="button button-primary"
+                      onClick={() => void copyUpdatedDecklist()}
+                      type="button"
+                    >
+                      Copy updated decklist
+                    </button>
+                  </div>
+                  <ul>
+                    {selectedSwaps.map((swap) => (
+                      <li key={recommendationKey(swap)}>
+                        {swap.cutName} → {swap.addName}
+                        <button
+                          className="button button-quiet selected-swap-remove"
+                          onClick={() => toggleSwap(swap)}
+                          type="button"
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <label className="field-label" htmlFor="updated-decklist">
+                    Updated decklist preview
+                  </label>
+                  <textarea
+                    id="updated-decklist"
+                    className="deck-textarea export-textarea"
+                    readOnly
+                    value={updatedDecklist}
+                    rows={8}
+                  />
+                </div>
+              )}
+            </>
+          ) : null}
+        </section>
+
+        <section className="panel import-panel" aria-labelledby="import-title">
+          <div className="section-heading">
+            <div className="section-number">4</div>
             <div>
               <p className="eyebrow">COLLECTION IMPORT</p>
               <h3 id="import-title">Bring in your ManaBox CSV</h3>
@@ -1166,17 +1656,183 @@ function App() {
 
         <section className="panel collection-panel" id="collection-list">
           <div className="section-heading">
-            <div className="section-number">4</div>
+            <div className="section-number">5</div>
             <div>
               <p className="eyebrow">LOCAL INVENTORY</p>
               <h3>Collection</h3>
             </div>
           </div>
+          <div className="collection-search">
+            <h4>Quick add a card</h4>
+            <p className="helper-text">
+              Search by name, choose the printing you own, then add its quantity.
+              Up to 20 recent printings are shown; only the card name is sent to
+              Scryfall.
+            </p>
+            <form
+              className="collection-search-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleCollectionSearch();
+              }}
+            >
+              <div>
+                <label className="field-label" htmlFor="collection-search-term">
+                  Card name
+                </label>
+                <input
+                  id="collection-search-term"
+                  className="deck-name-input"
+                  type="search"
+                  autoComplete="off"
+                  value={collectionSearchTerm}
+                  onChange={(event) => {
+                    setCollectionSearchTerm(event.currentTarget.value);
+                    setCollectionSearchResults([]);
+                    setSelectedCollectionCard(null);
+                    setCollectionSearchAttempted(false);
+                  }}
+                  placeholder="e.g. Sol Ring"
+                  disabled={!runtimeAvailable || activeTask !== null}
+                />
+              </div>
+              <button
+                className="button button-secondary"
+                type="submit"
+                disabled={
+                  !runtimeAvailable ||
+                  activeTask !== null ||
+                  collectionSearchTerm.trim().length < 2
+                }
+              >
+                {activeTask === "collection-search" ? "Searching…" : "Search"}
+              </button>
+            </form>
+            {collectionSearchAttempted && collectionSearchResults.length === 0 && (
+              <p className="search-empty" role="status">
+                No matching printings found. Try another part of the card name.
+              </p>
+            )}
+            {collectionSearchResults.length > 0 && (
+              <div className="collection-search-results" aria-label="Card printings">
+                {collectionSearchResults.map((card) => (
+                  <button
+                    className={`collection-search-result ${selectedCollectionCard?.scryfallId === card.scryfallId ? "is-selected" : ""}`}
+                    key={card.scryfallId}
+                    type="button"
+                    aria-pressed={selectedCollectionCard?.scryfallId === card.scryfallId}
+                    onClick={() => setSelectedCollectionCard(card)}
+                  >
+                    <strong>{card.name}</strong>
+                    <span>
+                      {card.setCode.toUpperCase()} · #{card.collectorNumber}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {selectedCollectionCard && (
+              <div className="single-card-entry">
+                <div className="selected-printing">
+                  Selected: <strong>{selectedCollectionCard.name}</strong>
+                  {" · "}
+                  {selectedCollectionCard.setCode.toUpperCase()} #
+                  {selectedCollectionCard.collectorNumber}
+                </div>
+                <div className="single-card-fields">
+                  <label>
+                    Quantity
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={singleAddQuantity}
+                      onChange={(event) =>
+                        setSingleAddQuantity(event.currentTarget.value)
+                      }
+                      disabled={activeTask !== null}
+                    />
+                  </label>
+                  <label>
+                    Condition
+                    <select
+                      value={singleAddCondition}
+                      onChange={(event) =>
+                        setSingleAddCondition(event.currentTarget.value)
+                      }
+                      disabled={activeTask !== null}
+                    >
+                      {[
+                        "Near Mint",
+                        "Lightly Played",
+                        "Moderately Played",
+                        "Heavily Played",
+                        "Damaged",
+                      ].map((condition) => (
+                        <option key={condition} value={condition}>
+                          {condition}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Language
+                    <select
+                      value={singleAddLanguage}
+                      onChange={(event) =>
+                        setSingleAddLanguage(event.currentTarget.value)
+                      }
+                      disabled={activeTask !== null}
+                    >
+                      {[
+                        "English",
+                        "Chinese Simplified",
+                        "Chinese Traditional",
+                        "French",
+                        "German",
+                        "Italian",
+                        "Japanese",
+                        "Korean",
+                        "Portuguese",
+                        "Russian",
+                        "Spanish",
+                      ].map((language) => (
+                        <option key={language} value={language}>
+                          {language}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="single-card-foil">
+                    <input
+                      type="checkbox"
+                      checked={singleAddFoil}
+                      onChange={(event) =>
+                        setSingleAddFoil(event.currentTarget.checked)
+                      }
+                      disabled={activeTask !== null}
+                    />
+                    Foil
+                  </label>
+                  <button
+                    className="button button-primary"
+                    onClick={() => void handleSingleCardAdd()}
+                    disabled={activeTask !== null}
+                    type="button"
+                  >
+                    {activeTask === "collection-add"
+                      ? "Adding…"
+                      : "Add to collection"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
           {collection.length === 0 ? (
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">✦</div>
               <h4>Your collection will appear here</h4>
-              <p>Import a CSV above to see owned cards and quantities.</p>
+              <p>Search for a card above or import a CSV to see owned cards and quantities.</p>
             </div>
           ) : (
             <div className="table-scroll">
@@ -1210,7 +1866,7 @@ function App() {
 
         <footer className="page-footer">
           <span>Commander Collection Swap Planner</span>
-          <span>Phase 2 · Deck import and review</span>
+          <span>Phase 3 · Explainable swap suggestions</span>
         </footer>
       </main>
     </div>

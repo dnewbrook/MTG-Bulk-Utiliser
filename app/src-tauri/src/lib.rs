@@ -15,6 +15,7 @@ use tauri::{Manager, State};
 const USER_AGENT: &str = "MTGBulkUtiliser/0.1.0";
 const BULK_DATA_URL: &str = "https://api.scryfall.com/bulk-data";
 const COLLECTION_URL: &str = "https://api.scryfall.com/cards/collection";
+const CARD_SEARCH_URL: &str = "https://api.scryfall.com/cards/search";
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_tag_hierarchy.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_decks.sql");
@@ -85,6 +86,16 @@ struct ResolvedCard {
     mana_value: Option<f64>,
     type_line: Option<String>,
     commander_legality: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionSearchResult {
+    scryfall_id: String,
+    oracle_id: String,
+    name: String,
+    set_code: String,
+    collector_number: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +174,85 @@ struct ImportSummary {
     mode: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionalTag {
+    tag_id: String,
+    label: String,
+    slug: String,
+    card_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeckTagCoverage {
+    tag_id: String,
+    label: String,
+    tagged_copies: i64,
+    tagged_entries: i64,
+    total_deck_copies: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecommendationTag {
+    tag_id: String,
+    label: String,
+    weight: String,
+    is_priority: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwapRecommendation {
+    cut_entry_order: i64,
+    cut_scryfall_id: String,
+    cut_name: String,
+    cut_mana_value: Option<f64>,
+    add_oracle_id: String,
+    add_scryfall_id: String,
+    add_name: String,
+    add_mana_value: Option<f64>,
+    available_copies: i64,
+    basic_land: bool,
+    shared_tags: Vec<RecommendationTag>,
+    priority_tags: Vec<RecommendationTag>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecommendationData {
+    deck_id: i64,
+    total_deck_copies: i64,
+    functional_tags: Vec<FunctionalTag>,
+    tag_coverage: Vec<DeckTagCoverage>,
+    recommendations: Vec<SwapRecommendation>,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateCard {
+    oracle_id: String,
+    scryfall_id: String,
+    name: String,
+    mana_value: Option<f64>,
+    available_copies: i64,
+    best_printing_copies: i64,
+    basic_land: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CardTag {
+    label: String,
+    weight: String,
+}
+
+struct RankedRecommendation {
+    recommendation: SwapRecommendation,
+    priority_count: usize,
+    shared_count: usize,
+    mana_value_difference: f64,
+}
+
 #[derive(Debug, Deserialize)]
 struct BulkCatalog {
     data: Vec<BulkFile>,
@@ -216,6 +306,12 @@ struct CollectionApiResponse {
     data: Vec<ApiCard>,
     #[serde(default)]
     not_found: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CardSearchResponse {
+    #[serde(default)]
+    data: Vec<ApiCard>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -956,6 +1052,77 @@ fn resolve_cards(
     })
 }
 
+fn name_search_query(search_term: &str) -> Result<String, String> {
+    let search_term = search_term.trim();
+    let character_count = search_term.chars().count();
+    if character_count < 2 {
+        return Err("Enter at least two characters to search for a card.".to_string());
+    }
+    if character_count > 100 {
+        return Err("Card search terms must be 100 characters or fewer.".to_string());
+    }
+    if search_term.chars().any(char::is_control) {
+        return Err("Card search terms cannot contain control characters.".to_string());
+    }
+    let escaped = search_term.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("name:\"{escaped}\""))
+}
+
+fn search_cards(
+    db: &Arc<Mutex<Connection>>,
+    search_term: &str,
+) -> Result<Vec<CollectionSearchResult>, String> {
+    let query = name_search_query(search_term)?;
+    let client = make_client()?;
+    let response = client
+        .get(CARD_SEARCH_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .query(&[
+            ("q", query.as_str()),
+            ("unique", "prints"),
+            ("order", "released"),
+            ("dir", "desc"),
+            ("page", "1"),
+        ])
+        .send()
+        .map_err(|error| format!("Could not search Scryfall cards: {error}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if !response.status().is_success() {
+        return Err(request_error(response, "card search"));
+    }
+    let result: CardSearchResponse = response
+        .json()
+        .map_err(|error| format!("Scryfall returned an invalid card search response: {error}"))?;
+    let cards: Vec<ApiCard> = result
+        .data
+        .into_iter()
+        .filter(|card| card.oracle_id.is_some())
+        .take(20)
+        .collect();
+
+    let mut connection = lock_db(db)?;
+    let transaction = connection.transaction().map_err(db_error)?;
+    let search_results = cards
+        .iter()
+        .map(|card| {
+            persist_printing(&transaction, card)?;
+            Ok(CollectionSearchResult {
+                scryfall_id: card.id.clone(),
+                oracle_id: card.oracle_id.clone().ok_or_else(|| {
+                    format!("Scryfall returned '{}' without an Oracle ID.", card.name)
+                })?,
+                name: card.name.clone(),
+                set_code: card.set.clone(),
+                collector_number: card.collector_number.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    transaction.commit().map_err(db_error)?;
+    Ok(search_results)
+}
+
 #[tauri::command]
 async fn resolve_collection_cards(
     state: State<'_, AppState>,
@@ -965,6 +1132,17 @@ async fn resolve_collection_cards(
     tauri::async_runtime::spawn_blocking(move || resolve_cards(&db, rows))
         .await
         .map_err(|error| format!("Card resolution task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn search_collection_cards(
+    state: State<'_, AppState>,
+    search_term: String,
+) -> Result<Vec<CollectionSearchResult>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || search_cards(&db, &search_term))
+        .await
+        .map_err(|error| format!("Card search task failed: {error}"))?
 }
 
 fn save_deck_data(db: &Arc<Mutex<Connection>>, input: SaveDeckInput) -> Result<i64, String> {
@@ -1130,6 +1308,394 @@ fn load_decks(connection: &Connection) -> Result<Vec<DeckReview>, String> {
     Ok(decks)
 }
 
+fn load_functional_tags(connection: &Connection) -> Result<Vec<FunctionalTag>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT ot.tag_id, ot.label, ot.slug, COUNT(DISTINCT ct.oracle_id)
+             FROM oracle_tags ot
+             JOIN card_tags ct ON ct.tag_id = ot.tag_id
+             WHERE ot.tag_type = 'oracle'
+             GROUP BY ot.tag_id, ot.label, ot.slug
+             ORDER BY lower(ot.label), ot.tag_id",
+        )
+        .map_err(db_error)?;
+    statement
+        .query_map([], |row| {
+            Ok(FunctionalTag {
+                tag_id: row.get(0)?,
+                label: row.get(1)?,
+                slug: row.get(2)?,
+                card_count: row.get(3)?,
+            })
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)
+}
+
+fn load_deck_tag_coverage(
+    connection: &Connection,
+    deck_id: i64,
+    total_deck_copies: i64,
+) -> Result<Vec<DeckTagCoverage>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT ot.tag_id, ot.label, SUM(e.quantity), COUNT(DISTINCT e.entry_order)
+             FROM deck_entries e
+             JOIN card_tags ct ON ct.oracle_id = e.oracle_id
+             JOIN oracle_tags ot ON ot.tag_id = ct.tag_id
+             WHERE e.deck_id = ?1
+               AND e.section IN ('commander', 'mainboard')
+               AND ot.tag_type = 'oracle'
+             GROUP BY ot.tag_id, ot.label
+             ORDER BY SUM(e.quantity) DESC, lower(ot.label), ot.tag_id",
+        )
+        .map_err(db_error)?;
+    statement
+        .query_map([deck_id], |row| {
+            Ok(DeckTagCoverage {
+                tag_id: row.get(0)?,
+                label: row.get(1)?,
+                tagged_copies: row.get(2)?,
+                tagged_entries: row.get(3)?,
+                total_deck_copies,
+            })
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)
+}
+
+fn load_candidate_cards(
+    connection: &Connection,
+    deck_id: i64,
+    commander_identity: &HashSet<String>,
+    deck_oracle_ids: &HashSet<String>,
+) -> Result<Vec<CandidateCard>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT ce.scryfall_id, ce.oracle_id, ce.name, SUM(ce.quantity),
+                    p.color_identity, p.mana_value, p.type_line, p.legalities,
+                    COALESCE((
+                        SELECT SUM(e.quantity)
+                        FROM deck_entries e
+                        WHERE e.deck_id = ?1 AND e.scryfall_id = ce.scryfall_id
+                    ), 0)
+             FROM collection_entries ce
+             JOIN resolved_printings p ON p.scryfall_id = ce.scryfall_id
+             GROUP BY ce.scryfall_id, ce.oracle_id, ce.name, p.color_identity,
+                      p.mana_value, p.type_line, p.legalities
+             ORDER BY lower(ce.name), ce.scryfall_id",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([deck_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+
+    let mut candidates = HashMap::<String, CandidateCard>::new();
+    for (
+        scryfall_id,
+        oracle_id,
+        name,
+        owned_copies,
+        color_identity_json,
+        mana_value,
+        type_line,
+        legalities_json,
+        copies_in_deck,
+    ) in rows
+    {
+        let available_copies = owned_copies - copies_in_deck;
+        if available_copies <= 0 {
+            continue;
+        }
+        let color_identity: Vec<String> =
+            serde_json::from_str(&color_identity_json).map_err(db_error)?;
+        if color_identity
+            .iter()
+            .any(|color| !commander_identity.contains(color))
+        {
+            continue;
+        }
+        let legalities: Value = serde_json::from_str(&legalities_json).map_err(db_error)?;
+        if legalities.get("commander").and_then(Value::as_str) != Some("legal") {
+            continue;
+        }
+        let basic_land = type_line
+            .as_deref()
+            .is_some_and(|type_line| type_line.to_lowercase().contains("basic land"));
+        if deck_oracle_ids.contains(&oracle_id) && !basic_land {
+            continue;
+        }
+
+        let candidate = candidates
+            .entry(oracle_id.clone())
+            .or_insert_with(|| CandidateCard {
+                oracle_id: oracle_id.clone(),
+                scryfall_id: scryfall_id.clone(),
+                name: name.clone(),
+                mana_value,
+                available_copies: 0,
+                best_printing_copies: 0,
+                basic_land,
+            });
+        candidate.available_copies = candidate
+            .available_copies
+            .checked_add(available_copies)
+            .ok_or_else(|| format!("Owned quantity overflow for '{}'.", name))?;
+        if available_copies > candidate.best_printing_copies
+            || (available_copies == candidate.best_printing_copies
+                && scryfall_id < candidate.scryfall_id)
+        {
+            candidate.scryfall_id = scryfall_id;
+            candidate.name = name;
+            candidate.mana_value = mana_value;
+            candidate.best_printing_copies = available_copies;
+        }
+    }
+
+    let mut candidates: Vec<CandidateCard> = candidates.into_values().collect();
+    candidates.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.oracle_id.cmp(&right.oracle_id))
+    });
+    Ok(candidates)
+}
+
+fn load_card_tags(
+    connection: &Connection,
+    deck_id: i64,
+) -> Result<HashMap<String, HashMap<String, CardTag>>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT ct.oracle_id, ct.tag_id, ot.label, ct.weight
+             FROM card_tags ct
+             JOIN oracle_tags ot ON ot.tag_id = ct.tag_id
+             WHERE ot.tag_type = 'oracle'
+               AND (
+                   ct.oracle_id IN (
+                       SELECT oracle_id FROM deck_entries WHERE deck_id = ?1
+                   )
+                   OR ct.oracle_id IN (
+                       SELECT oracle_id FROM collection_entries
+                   )
+               )
+             ORDER BY lower(ot.label), ot.tag_id",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([deck_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let mut tags_by_oracle = HashMap::<String, HashMap<String, CardTag>>::new();
+    for (oracle_id, tag_id, label, weight) in rows {
+        tags_by_oracle
+            .entry(oracle_id)
+            .or_default()
+            .insert(tag_id, CardTag { label, weight });
+    }
+    Ok(tags_by_oracle)
+}
+
+fn recommendation_data(
+    connection: &Connection,
+    deck_id: i64,
+    priority_tag_ids: Vec<String>,
+) -> Result<RecommendationData, String> {
+    let deck = load_decks(connection)?
+        .into_iter()
+        .find(|deck| deck.deck_id == deck_id)
+        .ok_or_else(|| format!("Saved deck {deck_id} was not found."))?;
+    let commanders: Vec<&DeckReviewEntry> = deck
+        .entries
+        .iter()
+        .filter(|entry| entry.section == "commander")
+        .collect();
+    if commanders.is_empty() {
+        return Err("The saved deck has no commander selected.".to_string());
+    }
+
+    let total_deck_copies = deck
+        .entries
+        .iter()
+        .filter(|entry| entry.section != "sideboard")
+        .try_fold(0_i64, |total, entry| total.checked_add(entry.quantity))
+        .ok_or_else(|| "Deck size exceeded the supported quantity range.".to_string())?;
+    let commander_identity: HashSet<String> = commanders
+        .iter()
+        .flat_map(|entry| entry.color_identity.iter().cloned())
+        .collect();
+    let deck_oracle_ids: HashSet<String> = deck
+        .entries
+        .iter()
+        .map(|entry| entry.oracle_id.clone())
+        .collect();
+
+    let functional_tags = load_functional_tags(connection)?;
+    let known_tag_ids: HashSet<String> = functional_tags
+        .iter()
+        .map(|tag| tag.tag_id.clone())
+        .collect();
+    let priority_tag_ids: HashSet<String> = priority_tag_ids.into_iter().collect();
+    if priority_tag_ids
+        .iter()
+        .any(|tag_id| !known_tag_ids.contains(tag_id))
+    {
+        return Err("One or more selected priority tags are no longer available.".to_string());
+    }
+    let tag_coverage = load_deck_tag_coverage(connection, deck_id, total_deck_copies)?;
+    let tags_by_oracle = load_card_tags(connection, deck_id)?;
+    let candidates =
+        load_candidate_cards(connection, deck_id, &commander_identity, &deck_oracle_ids)?;
+
+    let mut recommendations = Vec::new();
+    for cut in deck
+        .entries
+        .iter()
+        .filter(|entry| entry.section == "mainboard")
+    {
+        let cut_tags = tags_by_oracle.get(&cut.oracle_id);
+        let mut ranked = Vec::<RankedRecommendation>::new();
+        for candidate in &candidates {
+            if candidate.oracle_id == cut.oracle_id {
+                continue;
+            }
+            let Some(candidate_tags) = tags_by_oracle.get(&candidate.oracle_id) else {
+                continue;
+            };
+            let mut shared_tags = Vec::new();
+            let mut priority_tags = Vec::new();
+            for (tag_id, evidence) in candidate_tags {
+                let is_priority = priority_tag_ids.contains(tag_id);
+                if cut_tags.is_some_and(|tags| tags.contains_key(tag_id)) {
+                    shared_tags.push(RecommendationTag {
+                        tag_id: tag_id.clone(),
+                        label: evidence.label.clone(),
+                        weight: evidence.weight.clone(),
+                        is_priority,
+                    });
+                }
+                if is_priority {
+                    priority_tags.push(RecommendationTag {
+                        tag_id: tag_id.clone(),
+                        label: evidence.label.clone(),
+                        weight: evidence.weight.clone(),
+                        is_priority: true,
+                    });
+                }
+            }
+            if shared_tags.is_empty() && priority_tags.is_empty() {
+                continue;
+            }
+            shared_tags.sort_by(|left, right| left.label.cmp(&right.label));
+            priority_tags.sort_by(|left, right| left.label.cmp(&right.label));
+            let priority_count = priority_tags.len();
+            let shared_count = shared_tags.len();
+            let mana_value_difference = match (cut.mana_value, candidate.mana_value) {
+                (Some(cut_value), Some(add_value)) => (cut_value - add_value).abs(),
+                _ => f64::INFINITY,
+            };
+            ranked.push(RankedRecommendation {
+                recommendation: SwapRecommendation {
+                    cut_entry_order: cut.entry_order,
+                    cut_scryfall_id: cut.scryfall_id.clone(),
+                    cut_name: cut.name.clone(),
+                    cut_mana_value: cut.mana_value,
+                    add_oracle_id: candidate.oracle_id.clone(),
+                    add_scryfall_id: candidate.scryfall_id.clone(),
+                    add_name: candidate.name.clone(),
+                    add_mana_value: candidate.mana_value,
+                    available_copies: candidate.available_copies,
+                    basic_land: candidate.basic_land,
+                    shared_tags,
+                    priority_tags,
+                },
+                priority_count,
+                shared_count,
+                mana_value_difference,
+            });
+        }
+        ranked.sort_by(|left, right| {
+            right
+                .priority_count
+                .cmp(&left.priority_count)
+                .then_with(|| right.shared_count.cmp(&left.shared_count))
+                .then_with(|| {
+                    left.mana_value_difference
+                        .total_cmp(&right.mana_value_difference)
+                })
+                .then_with(|| {
+                    right
+                        .recommendation
+                        .available_copies
+                        .cmp(&left.recommendation.available_copies)
+                })
+                .then_with(|| {
+                    left.recommendation
+                        .add_name
+                        .cmp(&right.recommendation.add_name)
+                })
+                .then_with(|| {
+                    left.recommendation
+                        .add_oracle_id
+                        .cmp(&right.recommendation.add_oracle_id)
+                })
+        });
+        recommendations.extend(
+            ranked
+                .into_iter()
+                .take(3)
+                .map(|ranked| ranked.recommendation),
+        );
+    }
+
+    Ok(RecommendationData {
+        deck_id,
+        total_deck_copies,
+        functional_tags,
+        tag_coverage,
+        recommendations,
+    })
+}
+
+#[tauri::command]
+async fn get_deck_recommendations(
+    state: State<'_, AppState>,
+    deck_id: i64,
+    priority_tag_ids: Vec<String>,
+) -> Result<RecommendationData, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let connection = lock_db(&db)?;
+        recommendation_data(&connection, deck_id, priority_tag_ids)
+    })
+    .await
+    .map_err(|error| format!("Recommendation analysis task failed: {error}"))?
+}
+
 #[tauri::command]
 fn get_decks(state: State<'_, AppState>) -> Result<Vec<DeckReview>, String> {
     let connection = lock_db(&state.db)?;
@@ -1282,8 +1848,10 @@ pub fn run() {
             get_app_status,
             get_collection,
             get_decks,
+            get_deck_recommendations,
             sync_scryfall,
             resolve_collection_cards,
+            search_collection_cards,
             import_collection_rows,
             save_deck
         ])
@@ -1338,6 +1906,24 @@ mod tests {
         color_identity: &[&str],
         legality: &str,
     ) {
+        let color_identity_json =
+            serde_json::to_string(color_identity).expect("serialize identity");
+        let legalities_json = json!({ "commander": legality }).to_string();
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO oracle_cards
+                    (oracle_id, scryfall_id, name, color_identity, mana_value, type_line,
+                     oracle_text, legalities)
+                 VALUES (?1, ?2, ?3, ?4, 2, 'Creature', NULL, ?5)",
+                params![
+                    oracle_id,
+                    scryfall_id,
+                    name,
+                    color_identity_json,
+                    legalities_json
+                ],
+            )
+            .expect("cache test Oracle card");
         connection
             .execute(
                 "INSERT INTO resolved_printings
@@ -1348,11 +1934,47 @@ mod tests {
                     scryfall_id,
                     oracle_id,
                     name,
-                    serde_json::to_string(color_identity).expect("serialize identity"),
-                    json!({ "commander": legality }).to_string()
+                    color_identity_json,
+                    legalities_json
                 ],
             )
             .expect("cache test printing");
+    }
+
+    fn add_owned_printing(
+        connection: &Connection,
+        scryfall_id: &str,
+        oracle_id: &str,
+        name: &str,
+        quantity: i64,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO collection_entries(scryfall_id, oracle_id, name, quantity)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![scryfall_id, oracle_id, name, quantity],
+            )
+            .expect("add owned test printing");
+    }
+
+    fn add_test_tag(connection: &Connection, tag_id: &str, label: &str) {
+        connection
+            .execute(
+                "INSERT INTO oracle_tags(tag_id, tag_type, label, slug)
+                 VALUES (?1, 'oracle', ?2, ?3)",
+                params![tag_id, label, tag_id],
+            )
+            .expect("add test tag");
+    }
+
+    fn add_card_tag(connection: &Connection, oracle_id: &str, tag_id: &str, weight: &str) {
+        connection
+            .execute(
+                "INSERT INTO card_tags(oracle_id, tag_id, weight)
+                 VALUES (?1, ?2, ?3)",
+                params![oracle_id, tag_id, weight],
+            )
+            .expect("add test card tag");
     }
 
     fn resolve_input(
@@ -1530,6 +2152,174 @@ mod tests {
     }
 
     #[test]
+    fn recommendation_analysis_prioritizes_roles_and_filters_invalid_candidates() {
+        let db = test_database();
+        let deck_id;
+        {
+            let connection = db.lock().expect("database lock");
+            cache_printing(
+                &connection,
+                "commander-id",
+                "commander-oracle",
+                "Green Commander",
+                &["G"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "cut-id",
+                "cut-oracle",
+                "Cut Card",
+                &["G"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "already-id",
+                "already-oracle",
+                "Already in Deck",
+                &["G"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "owned-id",
+                "owned-oracle",
+                "Owned Match",
+                &["G"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "priority-id",
+                "priority-oracle",
+                "Priority Only",
+                &["G"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "off-color-id",
+                "off-color-oracle",
+                "Off Color",
+                &["U"],
+                "legal",
+            );
+            cache_printing(
+                &connection,
+                "banned-id",
+                "banned-oracle",
+                "Banned Card",
+                &["G"],
+                "banned",
+            );
+            add_owned_printing(
+                &connection,
+                "already-id",
+                "already-oracle",
+                "Already in Deck",
+                2,
+            );
+            add_owned_printing(&connection, "owned-id", "owned-oracle", "Owned Match", 2);
+            add_owned_printing(
+                &connection,
+                "priority-id",
+                "priority-oracle",
+                "Priority Only",
+                1,
+            );
+            add_owned_printing(
+                &connection,
+                "off-color-id",
+                "off-color-oracle",
+                "Off Color",
+                1,
+            );
+            add_owned_printing(&connection, "banned-id", "banned-oracle", "Banned Card", 1);
+            add_test_tag(&connection, "ramp-tag", "Ramp");
+            add_test_tag(&connection, "draw-tag", "Card Draw");
+            for oracle_id in [
+                "cut-oracle",
+                "already-oracle",
+                "owned-oracle",
+                "off-color-oracle",
+                "banned-oracle",
+            ] {
+                add_card_tag(&connection, oracle_id, "ramp-tag", "high");
+            }
+            add_card_tag(&connection, "owned-oracle", "draw-tag", "medium");
+            add_card_tag(&connection, "priority-oracle", "draw-tag", "high");
+        }
+
+        deck_id = save_deck_data(
+            &db,
+            SaveDeckInput {
+                name: "Test Commander Deck".to_string(),
+                entries: vec![
+                    DeckSaveEntry {
+                        scryfall_id: "commander-id".to_string(),
+                        section: "commander".to_string(),
+                        quantity: 1,
+                    },
+                    DeckSaveEntry {
+                        scryfall_id: "cut-id".to_string(),
+                        section: "mainboard".to_string(),
+                        quantity: 1,
+                    },
+                    DeckSaveEntry {
+                        scryfall_id: "already-id".to_string(),
+                        section: "mainboard".to_string(),
+                        quantity: 1,
+                    },
+                ],
+            },
+        )
+        .expect("save test deck");
+
+        let connection = db.lock().expect("database lock");
+        let result = recommendation_data(&connection, deck_id, vec!["draw-tag".to_string()])
+            .expect("analyze test deck");
+        assert_eq!(result.total_deck_copies, 3);
+        assert!(
+            result
+                .functional_tags
+                .iter()
+                .any(|tag| tag.tag_id == "ramp-tag")
+        );
+        let ramp_coverage = result
+            .tag_coverage
+            .iter()
+            .find(|coverage| coverage.tag_id == "ramp-tag")
+            .expect("ramp coverage");
+        assert_eq!(ramp_coverage.tagged_copies, 2);
+        assert_eq!(ramp_coverage.total_deck_copies, 3);
+
+        let cut_recommendations: Vec<&SwapRecommendation> = result
+            .recommendations
+            .iter()
+            .filter(|recommendation| recommendation.cut_entry_order == 1)
+            .collect();
+        assert!(cut_recommendations.iter().any(|recommendation| {
+            recommendation.add_oracle_id == "owned-oracle"
+                && recommendation.shared_tags[0].label == "Ramp"
+                && recommendation.priority_tags[0].label == "Card Draw"
+                && recommendation.available_copies == 2
+        }));
+        assert!(
+            cut_recommendations
+                .iter()
+                .any(|recommendation| recommendation.add_oracle_id == "priority-oracle")
+        );
+        assert!(result.recommendations.iter().all(|recommendation| {
+            !matches!(
+                recommendation.add_oracle_id.as_str(),
+                "already-oracle" | "off-color-oracle" | "banned-oracle"
+            )
+        }));
+        assert!(recommendation_data(&connection, deck_id, vec!["unknown".to_string()]).is_err());
+    }
+
+    #[test]
     fn card_resolution_prefers_exact_scryfall_printing_id() {
         let input = resolve_input(Some("PRINT-ID"), "Different Name", None, None);
         let card = ApiCard {
@@ -1580,6 +2370,22 @@ mod tests {
     }
 
     #[test]
+    fn card_name_search_quotes_terms_and_rejects_invalid_input() {
+        assert_eq!(
+            name_search_query("  Sol Ring  ").expect("valid card search"),
+            "name:\"Sol Ring\""
+        );
+        assert_eq!(
+            name_search_query("A \"B\"").expect("quoted card search"),
+            "name:\"A \\\"B\\\"\""
+        );
+        assert!(name_search_query(" ").is_err());
+        assert!(name_search_query("A").is_err());
+        assert!(name_search_query("Bad\nName").is_err());
+        assert!(name_search_query(&"a".repeat(101)).is_err());
+    }
+
+    #[test]
     fn collection_import_aggregates_duplicates_and_sets_or_adds_quantities() {
         let db = test_database();
         import_collection(&db, vec![import_row(1), import_row(2)], "set").expect("initial import");
@@ -1611,6 +2417,27 @@ mod tests {
             })
             .expect("read collection count");
         assert_eq!(entries, 0);
+    }
+
+    #[test]
+    #[ignore = "queries Scryfall's live card-search endpoint"]
+    fn live_scryfall_name_search_returns_and_caches_printings() {
+        let db = test_database();
+        let results = search_cards(&db, "Sol Ring").expect("search live Scryfall");
+        assert!(!results.is_empty());
+        assert!(results.len() <= 20);
+        assert!(
+            results
+                .iter()
+                .any(|card| card.name.eq_ignore_ascii_case("Sol Ring"))
+        );
+        let connection = db.lock().expect("database lock");
+        let cached: i64 = connection
+            .query_row("SELECT COUNT(*) FROM resolved_printings", [], |row| {
+                row.get(0)
+            })
+            .expect("count cached printings");
+        assert!(cached >= results.len() as i64);
     }
 
     #[test]
