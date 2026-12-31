@@ -112,6 +112,76 @@ textarea:focus-visible {
   font-size: 12px;
 }
 
+.settings-trigger {
+  min-height: 32px;
+  margin-left: 8px;
+  padding: 0 11px;
+}
+
+.settings-dialog {
+  width: min(560px, calc(100% - 32px));
+  max-width: none;
+  max-height: min(80vh, 700px);
+  padding: 24px;
+  color: var(--ink);
+  background: #fffefa;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 24px 80px rgb(22 33 23 / 25%);
+}
+
+.settings-dialog::backdrop {
+  background: rgb(24 35 26 / 44%);
+}
+
+.settings-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.settings-dialog-heading h2 {
+  margin: 0;
+  font-family: "Space Grotesk", "Segoe UI", sans-serif;
+}
+
+.settings-dialog > p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.settings-paths {
+  display: grid;
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.settings-paths div {
+  min-width: 0;
+}
+
+.settings-paths dt {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.settings-paths dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.deck-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 18px 42px;
+}
+
 .local-indicator,
 .status-dot {
   width: 8px;
@@ -319,6 +389,11 @@ textarea:focus-visible {
 
 .text-link:hover {
   text-decoration: underline;
+}
+
+.backup-button {
+  display: flex;
+  margin-top: 12px;
 }
 
 .import-panel,
@@ -1110,6 +1185,18 @@ code {
   .topbar {
     min-height: 66px;
     padding: 0 15px;
+  }
+
+  .topbar-note {
+    font-size: 0;
+  }
+
+  .topbar-note .settings-trigger {
+    font-size: 11px;
+  }
+
+  .deck-file-actions {
+    margin-left: 0;
   }
 
   .intro {

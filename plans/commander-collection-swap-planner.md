@@ -355,6 +355,39 @@ collection quantities and condition/finish details remain local.
 - **Increment status:** individual card search/add is implemented; the
   remaining Phase 4 usability and release work is still planned.
 
+### Phase 4 implementation increment — Database backup export (2026-12-30)
+
+- Added a native save dialog and SQLite online-backup snapshot for exporting
+  the complete local database, including collection, saved decks, and cached
+  Scryfall data. Export does not modify the active database.
+- Prevented selecting the active database itself as the backup destination.
+  The resulting SQLite file is unencrypted, and the UI and README say so.
+- Added a focused backup test that verifies schema and local data are copied.
+  A guard test also confirms that the active database cannot be selected as
+  its own backup destination, and a file-backed test reopens the exported
+  SQLite backup. Frontend tests/build, Rust formatting, 14 native tests (3
+  live-network tests ignored), and a native Tauri development launch pass.
+- **Increment status:** backup export is implemented; restore, broader
+  accessibility/empty-state review, and install/package testing remain planned.
+
+### Phase 4 implementation increment — Configurable storage and deck files (2026-12-30)
+
+- Added Settings for choosing the local data folder. The database and a
+  `decks/` folder share that location; changing folders copies and verifies
+  the current SQLite database before switching and leaves the original intact.
+- Persisted the active saved deck across app restarts.
+- Added readable text and app-native JSON deck save/load. Loading validates the
+  deck, resolves all card printings before creating a new saved deck, and makes
+  that deck active. The native format preserves card and printing identifiers.
+- Added native folder/file pickers and documented the storage and deck-file
+  workflow in the app README.
+- Validation passed: 13 frontend tests, TypeScript production build, Rust
+  formatting, 16 native tests (3 live-network tests ignored), and a Tauri
+  development startup smoke test. WSL emitted graphics-device warnings, but
+  the Vite frontend and native application both started.
+- Deck-file export remains a copy-on-save workflow; database backups are still
+  unencrypted.
+
 ## Risks and mitigations
 
 | Risk | Mitigation |

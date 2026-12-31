@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 import {
@@ -13,6 +14,12 @@ import {
   type DeckResolvedCard,
   parseDecklist,
 } from "./lib/deck-import";
+import {
+  deckFileStem,
+  formatDecklist,
+  parseNativeDeck,
+  serializeNativeDeck,
+} from "./lib/deck-files";
 import {
   buildUpdatedDecklist,
   canSelectSwap,
@@ -29,6 +36,13 @@ interface AppStatus {
   collectionCopyCount: number;
   lastCardDataUpdate: string | null;
   lastTagDataUpdate: string | null;
+}
+
+interface AppSettings {
+  dataFolder: string;
+  databasePath: string;
+  decksFolder: string;
+  lastActiveDeckId: number | null;
 }
 
 interface CollectionItem {
@@ -145,7 +159,10 @@ function mapImportRow(row: CollectionDraftRow) {
 
 function App() {
   const fileInput = useRef<HTMLInputElement>(null);
+  const settingsDialog = useRef<HTMLDialogElement>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [collection, setCollection] = useState<CollectionItem[]>([]);
   const [collectionSearchTerm, setCollectionSearchTerm] = useState("");
   const [collectionSearchResults, setCollectionSearchResults] = useState<
@@ -185,6 +202,10 @@ function App() {
     | "deck-save"
     | "collection-search"
     | "collection-add"
+    | "backup"
+    | "data-folder"
+    | "deck-file-load"
+    | "deck-file-save"
     | null
   >(null);
   const [runtimeAvailable] = useState(isTauri());
@@ -267,18 +288,25 @@ function App() {
   }, [selectedDeck]);
 
   async function refreshData() {
-    const [nextStatus, nextCollection, nextDecks] = await Promise.all([
+    const [nextStatus, nextCollection, nextDecks, nextSettings] = await Promise.all([
       invoke<AppStatus>("get_app_status"),
       invoke<CollectionItem[]>("get_collection"),
       invoke<SavedDeck[]>("get_decks"),
+      invoke<AppSettings>("get_app_settings"),
     ]);
     setStatus(nextStatus);
     setCollection(nextCollection);
     setDecks(nextDecks);
+    setAppSettings(nextSettings);
     setSelectedDeckId((current) =>
       current && nextDecks.some((deck) => deck.deckId === current)
         ? current
-        : (nextDecks[0]?.deckId ?? null),
+        : nextSettings.lastActiveDeckId &&
+            nextDecks.some(
+              (deck) => deck.deckId === nextSettings.lastActiveDeckId,
+            )
+          ? nextSettings.lastActiveDeckId
+          : (nextDecks[0]?.deckId ?? null),
     );
   }
 
@@ -293,6 +321,18 @@ function App() {
       })
       .finally(() => setIsLoading(false));
   }, [runtimeAvailable]);
+
+  useEffect(() => {
+    const dialog = settingsDialog.current;
+    if (!dialog) {
+      return;
+    }
+    if (settingsOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!settingsOpen && dialog.open) {
+      dialog.close();
+    }
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (!runtimeAvailable || selectedDeckId === null) {
@@ -366,6 +406,238 @@ function App() {
           ? "Scryfall card and tag data are already current."
           : `Updated ${result.oracleCards.toLocaleString()} cards and ${result.oracleTags.toLocaleString()} tags (${result.cardTaggings.toLocaleString()} card-tag links).`,
       );
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleDatabaseBackup() {
+    setActiveTask("backup");
+    setError("");
+    setNotice("");
+    try {
+      const destinationPath = await save({
+        title: "Export local database backup",
+        defaultPath: "commander-collection-backup.sqlite3",
+        filters: [
+          {
+            name: "SQLite database",
+            extensions: ["sqlite3", "db"],
+          },
+        ],
+      });
+      if (!destinationPath) {
+        return;
+      }
+      await invoke("export_database_backup", { destinationPath });
+      const fileName = destinationPath.split(/[\\/]/).pop() || "backup file";
+      setNotice(`Database backup saved as ${fileName}.`);
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleChangeDataFolder() {
+    if (!appSettings) {
+      return;
+    }
+    setError("");
+    setNotice("");
+    try {
+      const selected = await open({
+        title: "Choose app data folder",
+        directory: true,
+        multiple: false,
+        defaultPath: appSettings.dataFolder,
+      });
+      const selectedFolder = Array.isArray(selected) ? selected[0] : selected;
+      if (!selectedFolder || selectedFolder === appSettings.dataFolder) {
+        return;
+      }
+      if (
+        !window.confirm(
+          `Copy the current database to "${selectedFolder}"? The original database will be kept in its current folder.`,
+        )
+      ) {
+        return;
+      }
+
+      setActiveTask("data-folder");
+      const updatedSettings = await invoke<AppSettings>("change_data_folder", {
+        dataFolder: selectedFolder,
+      });
+      setAppSettings(updatedSettings);
+      await refreshData();
+      setSettingsOpen(false);
+      setNotice("App data folder changed. The original database was kept.");
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleSaveDeckFile(format: "txt" | "json") {
+    if (!selectedDeck || !appSettings) {
+      return;
+    }
+    setActiveTask("deck-file-save");
+    setError("");
+    setNotice("");
+    try {
+      const extension = format === "json" ? "json" : "txt";
+      const path = await save({
+        title: "Save deck file",
+        defaultPath: `${appSettings.decksFolder}/${deckFileStem(selectedDeck.name)}.${extension}`,
+        filters: [
+          {
+            name: format === "json" ? "Commander planner deck" : "Text decklist",
+            extensions: [extension],
+          },
+        ],
+      });
+      if (!path) {
+        return;
+      }
+      const contents =
+        format === "json"
+          ? serializeNativeDeck(selectedDeck)
+          : formatDecklist(selectedDeck);
+      await invoke("write_deck_file", { path, contents });
+      setNotice(`Deck saved to ${path.split(/[\\/]/).pop() || "file"}.`);
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleLoadDeckFile() {
+    if (!appSettings) {
+      return;
+    }
+    setActiveTask("deck-file-load");
+    setError("");
+    setNotice("");
+    try {
+      const selected = await open({
+        title: "Load deck file",
+        directory: false,
+        multiple: false,
+        defaultPath: appSettings.decksFolder,
+        filters: [
+          {
+            name: "Commander deck files",
+            extensions: ["txt", "json"],
+          },
+        ],
+      });
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (!path) {
+        return;
+      }
+
+      const contents = await invoke<string>("read_deck_file", { path });
+      const isNative = path.toLowerCase().endsWith(".json");
+      const fileStem =
+        path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "").trim() ||
+        "Imported deck";
+      const sourceRows = isNative
+        ? parseNativeDeck(contents).entries.map((entry, index) => ({
+            rowId: String(index + 1),
+            name: entry.name,
+            quantity: entry.quantity,
+            section: entry.section,
+            setCode: entry.setCode,
+            collectorNumber: entry.collectorNumber,
+            scryfallId: entry.scryfallId,
+          }))
+        : (() => {
+            const parsed = parseDecklist(contents);
+            if (parsed.errors.length > 0) {
+              throw new Error(parsed.errors.join(" "));
+            }
+            const invalidRows = parsed.rows.filter(
+              (row) => row.errors.length > 0,
+            );
+            if (invalidRows.length > 0) {
+              throw new Error(
+                invalidRows
+                  .map((row) => `Line ${row.lineNumber}: ${row.errors.join(" ")}`)
+                  .join(" "),
+              );
+            }
+            return parsed.rows.map((row) => ({
+              rowId: row.rowId,
+              name: row.name,
+              quantity: row.quantity,
+              section: row.section,
+              setCode: row.setCode,
+              collectorNumber: row.collectorNumber,
+              scryfallId: null,
+            }));
+          })();
+
+      const commanders = sourceRows.filter(
+        (row) => row.section === "commander",
+      );
+      if (
+        commanders.length === 0 ||
+        commanders.length > 2 ||
+        commanders.some((row) => row.quantity !== 1)
+      ) {
+        throw new Error(
+          "A saved Commander deck must contain one or two commander cards, each with quantity one.",
+        );
+      }
+
+      const resolution = await invoke<DeckResolveResponse>(
+        "resolve_collection_cards",
+        {
+          rows: sourceRows.map((row) => ({
+            rowId: row.rowId,
+            scryfallId: row.scryfallId,
+            name: row.name,
+            setCode: row.setCode || null,
+            collectorNumber: row.collectorNumber || null,
+          })),
+        },
+      );
+      const matches = new Map(
+        resolution.matches.map((card) => [card.rowId, card]),
+      );
+      const unresolved = sourceRows.filter((row) => !matches.has(row.rowId));
+      if (unresolved.length > 0) {
+        throw new Error(
+          `Could not resolve every card in the deck file: ${unresolved.map((row) => row.name).join(", ")}.`,
+        );
+      }
+
+      const deckId = await invoke<number>("save_deck", {
+        input: {
+          name: isNative ? parseNativeDeck(contents).name : fileStem,
+          entries: sourceRows.map((row) => {
+            const match = matches.get(row.rowId);
+            if (!match) {
+              throw new Error(`Could not resolve ${row.name}.`);
+            }
+            return {
+              scryfallId: match.scryfallId,
+              section: row.section,
+              quantity: row.quantity,
+            };
+          }),
+        },
+      });
+      await refreshData();
+      setSelectedDeckId(deckId);
+      await persistActiveDeck(deckId);
+      setSelectedSwaps([]);
+      setNotice("Deck file imported and saved as a new active deck.");
     } catch (cause) {
       setError(messageFromError(cause));
     } finally {
@@ -665,6 +937,13 @@ function App() {
     }
   }
 
+  async function persistActiveDeck(deckId: number) {
+    await invoke("set_active_deck", { deckId });
+    setAppSettings((current) =>
+      current ? { ...current, lastActiveDeckId: deckId } : current,
+    );
+  }
+
   async function handleSaveDeck() {
     if (
       deckRows.length === 0 ||
@@ -725,6 +1004,7 @@ function App() {
       setDismissedRecommendationKeys([]);
       await refreshData();
       setSelectedDeckId(deckId);
+      await persistActiveDeck(deckId);
       setDeckRows([]);
       setDeckText("");
       setDeckErrors([]);
@@ -767,6 +1047,9 @@ function App() {
       setAnalysis(null);
     }
     setSelectedDeckId(deckId);
+    void persistActiveDeck(deckId).catch((cause: unknown) => {
+      setError(messageFromError(cause));
+    });
   }
 
   async function copyUpdatedDecklist() {
@@ -801,6 +1084,14 @@ function App() {
         <div className="topbar-note">
           <span className="local-indicator" />
           Stored on this device
+          <button
+            className="button button-secondary settings-trigger"
+            onClick={() => setSettingsOpen(true)}
+            disabled={!runtimeAvailable || activeTask !== null}
+            type="button"
+          >
+            Settings
+          </button>
         </div>
       </header>
 
@@ -876,10 +1167,20 @@ function App() {
             <a className="text-link" href="#collection-list">
               View collection <span aria-hidden="true">↓</span>
             </a>
+            <button
+              className="button button-secondary backup-button"
+              onClick={() => void handleDatabaseBackup()}
+              disabled={!runtimeAvailable || activeTask !== null}
+              type="button"
+            >
+              {activeTask === "backup" ? "Saving backup…" : "Export database backup"}
+            </button>
             <p className="helper-text">
               Your collection stays on this device. Only card names,
               identifiers, and optional printing details are sent for
-              resolution; quantities and collection notes stay local.
+              resolution; quantities and collection notes stay local. The
+              backup contains your decks, collection, and cached card data. It
+              is an unencrypted SQLite file; save it somewhere private.
             </p>
           </article>
         </section>
@@ -1135,6 +1436,32 @@ function App() {
               <p className="eyebrow">LOCAL DECKS</p>
               <h3 id="deck-review-title">Deck review</h3>
             </div>
+          </div>
+          <div className="deck-file-actions">
+            <button
+              className="button button-secondary"
+              onClick={() => void handleLoadDeckFile()}
+              disabled={!runtimeAvailable || activeTask !== null}
+              type="button"
+            >
+              {activeTask === "deck-file-load" ? "Loading deck…" : "Load deck file"}
+            </button>
+            <button
+              className="button button-secondary"
+              onClick={() => void handleSaveDeckFile("txt")}
+              disabled={!runtimeAvailable || !selectedDeck || activeTask !== null}
+              type="button"
+            >
+              Save as text
+            </button>
+            <button
+              className="button button-secondary"
+              onClick={() => void handleSaveDeckFile("json")}
+              disabled={!runtimeAvailable || !selectedDeck || activeTask !== null}
+              type="button"
+            >
+              Save app file
+            </button>
           </div>
           {decks.length === 0 ? (
             <div className="empty-state">
@@ -1863,6 +2190,59 @@ function App() {
             </div>
           )}
         </section>
+
+        <dialog
+          ref={settingsDialog}
+          className="settings-dialog"
+          aria-labelledby="settings-title"
+          onClose={() => setSettingsOpen(false)}
+          onCancel={() => setSettingsOpen(false)}
+        >
+          <div className="settings-dialog-heading">
+            <div>
+              <p className="eyebrow">LOCAL STORAGE</p>
+              <h2 id="settings-title">Settings</h2>
+            </div>
+            <button
+              className="button button-quiet"
+              onClick={() => setSettingsOpen(false)}
+              type="button"
+            >
+              Close
+            </button>
+          </div>
+          <p>
+            Collection data, cached Scryfall data, and database backups are
+            stored in this folder. Saved deck files use its <code>decks</code>{" "}
+            subfolder.
+          </p>
+          <dl className="settings-paths">
+            <div>
+              <dt>Data folder</dt>
+              <dd>{appSettings?.dataFolder ?? "Loading…"}</dd>
+            </div>
+            <div>
+              <dt>Database</dt>
+              <dd>{appSettings?.databasePath ?? "Loading…"}</dd>
+            </div>
+            <div>
+              <dt>Deck files</dt>
+              <dd>{appSettings?.decksFolder ?? "Loading…"}</dd>
+            </div>
+          </dl>
+          <p className="helper-text">
+            Changing folders copies and verifies the current database, then
+            switches the app to the copy. The original remains untouched.
+          </p>
+          <button
+            className="button button-primary"
+            onClick={() => void handleChangeDataFolder()}
+            disabled={!appSettings || activeTask !== null}
+            type="button"
+          >
+            {activeTask === "data-folder" ? "Copying database…" : "Change data folder"}
+          </button>
+        </dialog>
 
         <footer className="page-footer">
           <span>Commander Collection Swap Planner</span>

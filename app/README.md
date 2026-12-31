@@ -37,11 +37,19 @@ import commands require `npm run tauri dev`.
 ## Local data and Scryfall
 
 The SQLite database is stored in the operating system's Tauri application-data
-directory. Oracle Cards and Oracle Tags are downloaded from Scryfall's current
+directory by default. Change the data folder in **Settings**; it contains the
+database and a `decks/` folder for deck files. Changing folders copies and
+verifies the database before switching, and keeps the original database in
+place. Oracle Cards and Oracle Tags are downloaded from Scryfall's current
 bulk-data catalog and cached locally. Collection rows are resolved through
 Scryfall's documented card-collection endpoint; only card identifiers/names,
 set codes, and collector numbers are sent for resolution. The app does not send
 collection quantities, purchase prices, condition, or notes.
+
+Use **Export database backup** in the inventory summary to save a consistent
+SQLite copy containing the collection, saved decks, and cached card data. The
+backup is not encrypted; store it somewhere private. The app does not currently
+restore backups.
 
 The collection importer previews rows before saving. For matching printings,
 choose whether to set the imported quantity or add to the existing quantity.
@@ -64,6 +72,11 @@ Malformed lines and unresolved card names stay visible for correction.
 Decks are saved locally after card resolution. The review shows section counts,
 color identity, off-color mainboard cards, and Commander legality reported by
 Scryfall. Direct Moxfield URL fetching is not enabled; paste a decklist export.
+Use **Save as text** to export a readable sectioned list or **Save app file** to
+preserve card and printing identifiers in the app's JSON format. **Load deck
+file** accepts either format, resolves every card before saving a new local deck,
+and makes the imported deck active. The selected saved deck is restored when the
+app restarts.
 
 ## Swap suggestions
 

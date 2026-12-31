@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -16,15 +16,37 @@ const USER_AGENT: &str = "MTGBulkUtiliser/0.1.0";
 const BULK_DATA_URL: &str = "https://api.scryfall.com/bulk-data";
 const COLLECTION_URL: &str = "https://api.scryfall.com/cards/collection";
 const CARD_SEARCH_URL: &str = "https://api.scryfall.com/cards/search";
+const DATABASE_FILE_NAME: &str = "commander-collection.db";
+const DECKS_DIRECTORY_NAME: &str = "decks";
+const MAX_DECK_FILE_BYTES: u64 = 2_000_000;
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_tag_hierarchy.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_decks.sql");
 
 struct AppState {
     db: Arc<Mutex<Connection>>,
+    settings: Arc<Mutex<StoredAppSettings>>,
+    settings_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredAppSettings {
+    data_folder: String,
+    #[serde(default)]
+    last_active_deck_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettingsView {
+    data_folder: String,
+    database_path: String,
+    decks_folder: String,
+    last_active_deck_id: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppStatus {
     oracle_card_count: i64,
@@ -332,6 +354,82 @@ fn db_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+fn load_app_settings(
+    settings_path: &Path,
+    default_data_folder: &Path,
+) -> Result<StoredAppSettings, String> {
+    let settings = if settings_path.exists() {
+        let contents = fs::read(settings_path).map_err(db_error)?;
+        serde_json::from_slice::<StoredAppSettings>(&contents)
+            .map_err(|error| format!("Could not read app settings: {error}"))?
+    } else {
+        StoredAppSettings {
+            data_folder: default_data_folder.to_string_lossy().into_owned(),
+            last_active_deck_id: None,
+        }
+    };
+    if settings.data_folder.trim().is_empty() || !Path::new(&settings.data_folder).is_absolute() {
+        return Err("The configured app data folder must be an absolute path.".to_string());
+    }
+    if settings
+        .last_active_deck_id
+        .is_some_and(|deck_id| deck_id <= 0)
+    {
+        return Err("The configured active deck ID is invalid.".to_string());
+    }
+    Ok(settings)
+}
+
+fn save_app_settings(settings_path: &Path, settings: &StoredAppSettings) -> Result<(), String> {
+    if let Some(parent) = settings_path.parent() {
+        fs::create_dir_all(parent).map_err(db_error)?;
+    }
+    let contents = serde_json::to_vec_pretty(settings).map_err(db_error)?;
+    fs::write(settings_path, contents).map_err(db_error)
+}
+
+fn app_settings_view(settings: &StoredAppSettings) -> AppSettingsView {
+    let data_folder = PathBuf::from(&settings.data_folder);
+    AppSettingsView {
+        database_path: data_folder
+            .join(DATABASE_FILE_NAME)
+            .to_string_lossy()
+            .into_owned(),
+        decks_folder: data_folder
+            .join(DECKS_DIRECTORY_NAME)
+            .to_string_lossy()
+            .into_owned(),
+        data_folder: settings.data_folder.clone(),
+        last_active_deck_id: settings.last_active_deck_id,
+    }
+}
+
+fn remove_database_files(path: &Path) -> Result<(), String> {
+    let mut files = vec![path.to_path_buf()];
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        files.push(PathBuf::from(sidecar));
+    }
+    for file in files {
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("Could not remove partial database file: {error}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_database_error(error: String, path: &Path) -> String {
+    match remove_database_files(path) {
+        Ok(()) => error,
+        Err(cleanup_error) => format!("{error}. {cleanup_error}"),
+    }
+}
+
 fn initialize_database(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(db_error)?;
@@ -422,10 +520,187 @@ fn app_status(connection: &Connection) -> Result<AppStatus, String> {
     })
 }
 
+fn database_deck_count(connection: &Connection) -> Result<i64, String> {
+    connection
+        .query_row("SELECT COUNT(*) FROM decks", [], |row| row.get(0))
+        .map_err(db_error)
+}
+
+fn verify_database_copy(source: &Connection, copy: &Connection) -> Result<(), String> {
+    let integrity: String = copy
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if integrity != "ok" {
+        return Err(format!(
+            "The copied database failed its integrity check: {integrity}"
+        ));
+    }
+    if app_status(source)? != app_status(copy)?
+        || database_deck_count(source)? != database_deck_count(copy)?
+    {
+        return Err("The copied database did not match the current database.".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_app_status(state: State<'_, AppState>) -> Result<AppStatus, String> {
     let connection = lock_db(&state.db)?;
     app_status(&connection)
+}
+
+#[tauri::command]
+fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsView, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "The app settings lock was poisoned.".to_string())?;
+    Ok(app_settings_view(&settings))
+}
+
+fn change_data_folder_data(
+    db: &Arc<Mutex<Connection>>,
+    settings: &Arc<Mutex<StoredAppSettings>>,
+    settings_path: &Path,
+    selected_folder: &str,
+) -> Result<AppSettingsView, String> {
+    let selected_folder = PathBuf::from(selected_folder.trim());
+    if !selected_folder.is_absolute() || !selected_folder.is_dir() {
+        return Err("Choose an existing absolute folder for app data.".to_string());
+    }
+
+    let mut current_connection = lock_db(db)?;
+    let mut current_settings = settings
+        .lock()
+        .map_err(|_| "The app settings lock was poisoned.".to_string())?;
+    let current_folder = fs::canonicalize(&current_settings.data_folder).map_err(db_error)?;
+    let selected_folder = fs::canonicalize(selected_folder).map_err(db_error)?;
+    if current_folder == selected_folder {
+        return Ok(app_settings_view(&current_settings));
+    }
+
+    let destination_path = selected_folder.join(DATABASE_FILE_NAME);
+    if destination_path.exists() {
+        return Err(
+            "The selected folder already contains a database. Choose another folder to copy the current data there."
+                .to_string(),
+        );
+    }
+    let temporary_path =
+        selected_folder.join(format!(".commander-collection-{}.tmp", std::process::id()));
+    if temporary_path.exists() {
+        return Err(
+            "A temporary database copy already exists in the selected folder. Remove it and try again."
+                .to_string(),
+        );
+    }
+
+    let mut temporary_connection = match Connection::open(&temporary_path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return Err(cleanup_database_error(
+                format!("Could not create a database copy: {error}"),
+                &temporary_path,
+            ));
+        }
+    };
+    if let Err(error) = backup_database_contents(&current_connection, &mut temporary_connection) {
+        drop(temporary_connection);
+        return Err(cleanup_database_error(
+            format!("Could not copy the current database: {error}"),
+            &temporary_path,
+        ));
+    }
+    if let Err(error) = verify_database_copy(&current_connection, &temporary_connection) {
+        drop(temporary_connection);
+        return Err(cleanup_database_error(error, &temporary_path));
+    }
+    drop(temporary_connection);
+
+    if let Err(error) = fs::rename(&temporary_path, &destination_path) {
+        return Err(cleanup_database_error(
+            format!("Could not place the database copy: {error}"),
+            &temporary_path,
+        ));
+    }
+
+    let decks_folder = selected_folder.join(DECKS_DIRECTORY_NAME);
+    if let Err(error) = fs::create_dir_all(&decks_folder) {
+        return Err(cleanup_database_error(
+            format!("Could not create the decks folder: {error}"),
+            &destination_path,
+        ));
+    }
+    let new_connection = match initialize_database(&destination_path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return Err(cleanup_database_error(
+                format!("Could not open the copied database: {error}"),
+                &destination_path,
+            ));
+        }
+    };
+    if let Err(error) = verify_database_copy(&current_connection, &new_connection) {
+        drop(new_connection);
+        return Err(cleanup_database_error(error, &destination_path));
+    }
+
+    let next_settings = StoredAppSettings {
+        data_folder: selected_folder.to_string_lossy().into_owned(),
+        last_active_deck_id: current_settings.last_active_deck_id,
+    };
+    if let Err(error) = save_app_settings(settings_path, &next_settings) {
+        drop(new_connection);
+        return Err(cleanup_database_error(
+            format!("Could not save the new data folder setting: {error}"),
+            &destination_path,
+        ));
+    }
+
+    *current_connection = new_connection;
+    *current_settings = next_settings.clone();
+    Ok(app_settings_view(&next_settings))
+}
+
+#[tauri::command]
+async fn change_data_folder(
+    state: State<'_, AppState>,
+    data_folder: String,
+) -> Result<AppSettingsView, String> {
+    let db = Arc::clone(&state.db);
+    let settings = Arc::clone(&state.settings);
+    let settings_path = state.settings_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        change_data_folder_data(&db, &settings, &settings_path, &data_folder)
+    })
+    .await
+    .map_err(|error| format!("Changing the app data folder failed: {error}"))?
+}
+
+#[tauri::command]
+fn set_active_deck(state: State<'_, AppState>, deck_id: Option<i64>) -> Result<(), String> {
+    let connection = lock_db(&state.db)?;
+    if let Some(deck_id) = deck_id {
+        let exists = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM decks WHERE deck_id = ?1)",
+                [deck_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(db_error)?;
+        if !exists {
+            return Err(format!("Saved deck {deck_id} does not exist."));
+        }
+    }
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| "The app settings lock was poisoned.".to_string())?;
+    let mut next = settings.clone();
+    next.last_active_deck_id = deck_id;
+    save_app_settings(&state.settings_path, &next)?;
+    *settings = next;
+    Ok(())
 }
 
 #[tauri::command]
@@ -461,6 +736,51 @@ fn get_collection(state: State<'_, AppState>) -> Result<Vec<CollectionItem>, Str
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
     Ok(items)
+}
+
+fn backup_database_contents(
+    source: &Connection,
+    destination: &mut Connection,
+) -> Result<(), String> {
+    let backup = rusqlite::backup::Backup::new(source, destination).map_err(db_error)?;
+    backup
+        .run_to_completion(100, Duration::from_millis(25), None)
+        .map_err(db_error)
+}
+
+fn write_database_backup(db: &Arc<Mutex<Connection>>, destination: &Path) -> Result<(), String> {
+    if destination.as_os_str().is_empty() {
+        return Err("Choose a destination for the database backup.".to_string());
+    }
+
+    let connection = lock_db(db)?;
+    let source_path: String = connection
+        .query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(db_error)?;
+    if !source_path.is_empty() && destination.exists() {
+        let source_path = fs::canonicalize(source_path).map_err(db_error)?;
+        let destination_path = fs::canonicalize(destination).map_err(db_error)?;
+        if source_path == destination_path {
+            return Err("The backup destination cannot be the active database.".to_string());
+        }
+    }
+
+    let mut backup_connection = Connection::open(destination)
+        .map_err(|error| format!("Could not open backup destination: {error}"))?;
+    backup_database_contents(&connection, &mut backup_connection)
+        .map_err(|error| format!("Could not create database backup: {error}"))
+}
+
+#[tauri::command]
+async fn export_database_backup(
+    state: State<'_, AppState>,
+    destination_path: String,
+) -> Result<(), String> {
+    let db = Arc::clone(&state.db);
+    let destination = PathBuf::from(destination_path);
+    tauri::async_runtime::spawn_blocking(move || write_database_backup(&db, &destination))
+        .await
+        .map_err(|error| format!("Database backup task failed: {error}"))?
 }
 
 fn make_client() -> Result<Client, String> {
@@ -1702,6 +2022,56 @@ fn get_decks(state: State<'_, AppState>) -> Result<Vec<DeckReview>, String> {
     load_decks(&connection)
 }
 
+fn validate_deck_file_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Deck file paths must be absolute.".to_string());
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("txt" | "json")) {
+        return Err("Deck files must use the .txt or .json extension.".to_string());
+    }
+    Ok(())
+}
+
+fn read_deck_file_contents(path: &Path) -> Result<String, String> {
+    validate_deck_file_path(path)?;
+    let metadata = fs::metadata(path).map_err(db_error)?;
+    if metadata.len() > MAX_DECK_FILE_BYTES {
+        return Err("Deck files must be 2 MB or smaller.".to_string());
+    }
+    fs::read_to_string(path).map_err(|error| format!("Could not read the deck file: {error}"))
+}
+
+fn write_deck_file_contents(path: &Path, contents: &str) -> Result<(), String> {
+    validate_deck_file_path(path)?;
+    if contents.len() as u64 > MAX_DECK_FILE_BYTES {
+        return Err("Deck files must be 2 MB or smaller.".to_string());
+    }
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err("The selected deck folder does not exist.".to_string());
+    }
+    fs::write(path, contents).map_err(|error| format!("Could not save the deck file: {error}"))
+}
+
+#[tauri::command]
+async fn read_deck_file(path: String) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || read_deck_file_contents(&path))
+        .await
+        .map_err(|error| format!("Deck file read task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn write_deck_file(path: String, contents: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || write_deck_file_contents(&path, &contents))
+        .await
+        .map_err(|error| format!("Deck file write task failed: {error}"))?
+}
+
 #[tauri::command]
 async fn save_deck(state: State<'_, AppState>, input: SaveDeckInput) -> Result<i64, String> {
     let db = Arc::clone(&state.db);
@@ -1835,19 +2205,37 @@ async fn import_collection_rows(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
-            let database_path = data_dir.join("commander-collection.db");
+            let default_data_folder = app.path().app_data_dir()?;
+            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            let settings = load_app_settings(&settings_path, &default_data_folder)
+                .map_err(std::io::Error::other)?;
+            let data_folder = PathBuf::from(&settings.data_folder);
+            fs::create_dir_all(&data_folder)?;
+            fs::create_dir_all(data_folder.join(DECKS_DIRECTORY_NAME))?;
+            if !settings_path.exists() {
+                save_app_settings(&settings_path, &settings).map_err(std::io::Error::other)?;
+            }
+            let database_path = data_folder.join(DATABASE_FILE_NAME);
             let connection = initialize_database(&database_path).map_err(std::io::Error::other)?;
             app.manage(AppState {
                 db: Arc::new(Mutex::new(connection)),
+                settings: Arc::new(Mutex::new(settings)),
+                settings_path,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_app_status,
+            get_app_settings,
+            change_data_folder,
+            set_active_deck,
             get_collection,
+            export_database_backup,
             get_decks,
+            read_deck_file,
+            write_deck_file,
             get_deck_recommendations,
             sync_scryfall,
             resolve_collection_cards,
@@ -1875,6 +2263,19 @@ mod tests {
             .execute_batch(MIGRATION_003)
             .expect("apply deck migration");
         Arc::new(Mutex::new(connection))
+    }
+
+    fn temporary_test_directory(label: &str) -> PathBuf {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "commander-collection-{label}-{}-{unique_id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temporary test directory");
+        path
     }
 
     fn import_row(quantity: i64) -> CollectionImportRow {
@@ -2036,6 +2437,81 @@ mod tests {
         assert_eq!(version, 3);
         assert_eq!(hierarchy_columns, 3);
         assert_eq!(deck_table, 1);
+    }
+
+    #[test]
+    fn app_settings_round_trip_and_reject_relative_data_folder() {
+        let directory = temporary_test_directory("settings");
+        let settings_path = directory.join("settings.json");
+        let settings = StoredAppSettings {
+            data_folder: directory.to_string_lossy().into_owned(),
+            last_active_deck_id: Some(7),
+        };
+
+        save_app_settings(&settings_path, &settings).expect("save settings");
+        let loaded = load_app_settings(&settings_path, &directory).expect("load settings");
+        let invalid = StoredAppSettings {
+            data_folder: "relative-folder".to_string(),
+            last_active_deck_id: None,
+        };
+        fs::write(
+            &settings_path,
+            serde_json::to_vec(&invalid).expect("serialize invalid settings"),
+        )
+        .expect("write invalid settings");
+
+        assert_eq!(loaded.data_folder, settings.data_folder);
+        assert_eq!(loaded.last_active_deck_id, Some(7));
+        assert!(load_app_settings(&settings_path, &directory).is_err());
+        fs::remove_dir_all(directory).expect("remove temporary test directory");
+    }
+
+    #[test]
+    fn changing_data_folder_copies_database_and_keeps_original() {
+        let root = temporary_test_directory("data-folder");
+        let current_folder = root.join("current");
+        let selected_folder = root.join("selected");
+        fs::create_dir_all(&current_folder).expect("create current data folder");
+        fs::create_dir_all(&selected_folder).expect("create selected data folder");
+        let current_database_path = current_folder.join(DATABASE_FILE_NAME);
+        let connection =
+            initialize_database(&current_database_path).expect("initialize current database");
+        connection
+            .execute(
+                "INSERT INTO collection_entries(scryfall_id, oracle_id, name, quantity)
+                 VALUES ('printing', 'oracle', 'Sol Ring', 2)",
+                [],
+            )
+            .expect("insert test collection row");
+        let db = Arc::new(Mutex::new(connection));
+        let settings = Arc::new(Mutex::new(StoredAppSettings {
+            data_folder: current_folder.to_string_lossy().into_owned(),
+            last_active_deck_id: None,
+        }));
+        let settings_path = root.join("config/settings.json");
+
+        let result = change_data_folder_data(
+            &db,
+            &settings,
+            &settings_path,
+            &selected_folder.to_string_lossy(),
+        )
+        .expect("change data folder");
+        let new_database_path = selected_folder.join(DATABASE_FILE_NAME);
+        let copied = Connection::open(&new_database_path).expect("open copied database");
+        let copied_status = app_status(&copied).expect("read copied database status");
+        let loaded_settings =
+            load_app_settings(&settings_path, &current_folder).expect("read persisted settings");
+
+        assert!(current_database_path.is_file());
+        assert!(new_database_path.is_file());
+        assert!(selected_folder.join(DECKS_DIRECTORY_NAME).is_dir());
+        assert_eq!(copied_status.collection_copy_count, 2);
+        assert_eq!(result.data_folder, selected_folder.to_string_lossy());
+        assert_eq!(loaded_settings.data_folder, result.data_folder);
+        drop(copied);
+        drop(db);
+        fs::remove_dir_all(root).expect("remove temporary test directory");
     }
 
     #[test]
@@ -2417,6 +2893,106 @@ mod tests {
             })
             .expect("read collection count");
         assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn database_backup_copies_schema_and_local_data() {
+        let source = test_database();
+        let source_connection = source.lock().expect("source database lock");
+        source_connection
+            .execute(
+                "INSERT INTO app_metadata(key, value) VALUES ('backup_test', 'preserved')",
+                [],
+            )
+            .expect("insert backup fixture");
+        let mut destination = Connection::open_in_memory().expect("open destination database");
+        destination
+            .execute_batch("CREATE TABLE stale_backup_data(value TEXT);")
+            .expect("initialize existing backup destination");
+
+        backup_database_contents(&source_connection, &mut destination)
+            .expect("copy database contents");
+
+        let metadata: String = destination
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'backup_test'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read copied metadata");
+        let table_count: i64 = destination
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'decks'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read copied schema");
+        let stale_table_count: i64 = destination
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stale_backup_data'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check overwritten backup schema");
+        assert_eq!(metadata, "preserved");
+        assert_eq!(table_count, 1);
+        assert_eq!(stale_table_count, 0);
+    }
+
+    #[test]
+    fn database_backup_writes_a_readable_sqlite_file() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "commander-collection-backup-{}-{unique_id}.sqlite3",
+            std::process::id()
+        ));
+        let source = test_database();
+        source
+            .lock()
+            .expect("source database lock")
+            .execute(
+                "INSERT INTO app_metadata(key, value) VALUES ('backup_test', 'saved to file')",
+                [],
+            )
+            .expect("insert backup fixture");
+
+        write_database_backup(&source, &path).expect("write database backup file");
+        let backup = Connection::open(&path).expect("open database backup file");
+        let metadata: String = backup
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'backup_test'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read database backup file");
+        drop(backup);
+        drop(source);
+        std::fs::remove_file(&path).expect("remove temporary backup file");
+
+        assert_eq!(metadata, "saved to file");
+    }
+
+    #[test]
+    fn database_backup_rejects_the_active_database_path() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "commander-collection-active-db-{}-{unique_id}.sqlite3",
+            std::process::id()
+        ));
+        let connection = Connection::open(&path).expect("open active database");
+        let db = Arc::new(Mutex::new(connection));
+
+        let result = write_database_backup(&db, &path);
+        drop(db);
+        std::fs::remove_file(&path).expect("remove temporary database");
+
+        assert!(result.is_err_and(|error| error.contains("active database")));
     }
 
     #[test]
