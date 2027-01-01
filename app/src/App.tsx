@@ -203,6 +203,7 @@ function App() {
     | "collection-search"
     | "collection-add"
     | "backup"
+    | "restore"
     | "data-folder"
     | "deck-file-load"
     | "deck-file-save"
@@ -287,7 +288,7 @@ function App() {
     };
   }, [selectedDeck]);
 
-  async function refreshData() {
+  async function refreshData(resetDeckSelection = false): Promise<SavedDeck[]> {
     const [nextStatus, nextCollection, nextDecks, nextSettings] = await Promise.all([
       invoke<AppStatus>("get_app_status"),
       invoke<CollectionItem[]>("get_collection"),
@@ -299,15 +300,19 @@ function App() {
     setDecks(nextDecks);
     setAppSettings(nextSettings);
     setSelectedDeckId((current) =>
-      current && nextDecks.some((deck) => deck.deckId === current)
+      !resetDeckSelection &&
+      current &&
+      nextDecks.some((deck) => deck.deckId === current)
         ? current
-        : nextSettings.lastActiveDeckId &&
+        : !resetDeckSelection &&
+            nextSettings.lastActiveDeckId &&
             nextDecks.some(
               (deck) => deck.deckId === nextSettings.lastActiveDeckId,
             )
           ? nextSettings.lastActiveDeckId
           : (nextDecks[0]?.deckId ?? null),
     );
+    return nextDecks;
   }
 
   useEffect(() => {
@@ -405,6 +410,62 @@ function App() {
         result.alreadyCurrent
           ? "Scryfall card and tag data are already current."
           : `Updated ${result.oracleCards.toLocaleString()} cards and ${result.oracleTags.toLocaleString()} tags (${result.cardTaggings.toLocaleString()} card-tag links).`,
+      );
+    } catch (cause) {
+      setError(messageFromError(cause));
+    } finally {
+      setActiveTask(null);
+    }
+  }
+
+  async function handleDatabaseRestore() {
+    setError("");
+    setNotice("");
+    try {
+      const selected = await open({
+        title: "Choose database backup to restore",
+        directory: false,
+        multiple: false,
+        filters: [
+          {
+            name: "SQLite database backup",
+            extensions: ["sqlite3", "db", "sqlite"],
+          },
+        ],
+      });
+      const backupPath = Array.isArray(selected) ? selected[0] : selected;
+      if (!backupPath) {
+        return;
+      }
+      const backupName = backupPath.split(/[\\/]/).pop() || "selected backup";
+      if (
+        !window.confirm(
+          `Restore "${backupName}"? This replaces the current collection, saved decks, and cached card data. The app will first save an automatic safety backup.`,
+        )
+      ) {
+        return;
+      }
+
+      setActiveTask("restore");
+      const safetyBackupPath = await invoke<string>("restore_database_backup", {
+        backupPath,
+      });
+      try {
+        const restoredDecks = await refreshData(true);
+        const activeDeckId = restoredDecks[0]?.deckId ?? null;
+        setSelectedDeckId(activeDeckId);
+        await persistActiveDeck(activeDeckId);
+        setSelectedSwaps([]);
+        setDismissedRecommendationKeys([]);
+        setAnalysis(null);
+      } catch (cause) {
+        setError(
+          `Database restore completed, but refreshing the app failed: ${messageFromError(cause)}. The pre-restore safety backup is at ${safetyBackupPath}.`,
+        );
+        return;
+      }
+      setNotice(
+        `Database restored. Pre-restore safety backup saved at ${safetyBackupPath}.`,
       );
     } catch (cause) {
       setError(messageFromError(cause));
@@ -937,7 +998,7 @@ function App() {
     }
   }
 
-  async function persistActiveDeck(deckId: number) {
+  async function persistActiveDeck(deckId: number | null) {
     await invoke("set_active_deck", { deckId });
     setAppSettings((current) =>
       current ? { ...current, lastActiveDeckId: deckId } : current,
@@ -1175,12 +1236,23 @@ function App() {
             >
               {activeTask === "backup" ? "Saving backup…" : "Export database backup"}
             </button>
+            <button
+              className="button button-secondary backup-button"
+              onClick={() => void handleDatabaseRestore()}
+              disabled={!runtimeAvailable || activeTask !== null}
+              type="button"
+            >
+              {activeTask === "restore"
+                ? "Restoring database…"
+                : "Restore database backup"}
+            </button>
             <p className="helper-text">
               Your collection stays on this device. Only card names,
               identifiers, and optional printing details are sent for
               resolution; quantities and collection notes stay local. The
               backup contains your decks, collection, and cached card data. It
               is an unencrypted SQLite file; save it somewhere private.
+              Restoring replaces this data after creating a safety backup.
             </p>
           </article>
         </section>

@@ -48,8 +48,11 @@ collection quantities, purchase prices, condition, or notes.
 
 Use **Export database backup** in the inventory summary to save a consistent
 SQLite copy containing the collection, saved decks, and cached card data. The
-backup is not encrypted; store it somewhere private. The app does not currently
-restore backups.
+backup is unencrypted; store it somewhere private. **Restore database backup**
+replaces the current database after a confirmation and validates the selected
+file first. Before replacing anything, the app automatically saves a safety
+backup beside the active database; the resulting path is shown when restore
+completes.
 
 The collection importer previews rows before saving. For matching printings,
 choose whether to set the imported quantity or add to the existing quantity.

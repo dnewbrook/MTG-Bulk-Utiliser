@@ -1,6 +1,6 @@
 use flate2::read::GzDecoder;
 use reqwest::blocking::{Client, Response};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
 
 const USER_AGENT: &str = "MTGBulkUtiliser/0.1.0";
@@ -771,6 +771,133 @@ fn write_database_backup(db: &Arc<Mutex<Connection>>, destination: &Path) -> Res
         .map_err(|error| format!("Could not create database backup: {error}"))
 }
 
+fn database_file_path(connection: &Connection) -> Result<PathBuf, String> {
+    let path: String = connection
+        .query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(db_error)?;
+    if path.is_empty() {
+        return Err("The active database does not have a file path.".to_string());
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn verify_restorable_database(connection: &Connection) -> Result<(), String> {
+    let integrity: String = connection
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if integrity != "ok" {
+        return Err(format!(
+            "The selected backup failed its integrity check: {integrity}"
+        ));
+    }
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if version != 3 {
+        return Err(format!(
+            "This backup uses database schema version {version}; this app supports version 3."
+        ));
+    }
+    app_status(connection)?;
+    database_deck_count(connection)?;
+    Ok(())
+}
+
+fn unique_restore_backup_path(directory: &Path) -> Result<PathBuf, String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(db_error)?
+        .as_nanos();
+    for suffix in 0..100 {
+        let candidate = directory.join(format!(
+            "commander-collection-pre-restore-{}-{timestamp}-{suffix}.sqlite3",
+            std::process::id()
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("Could not choose a unique path for the pre-restore safety backup.".to_string())
+}
+
+fn write_database_backup_file(source: &Connection, destination: &Path) -> Result<(), String> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| format!("Could not create the safety backup file: {error}"))?;
+
+    let result = (|| {
+        let mut backup_connection = Connection::open(destination).map_err(db_error)?;
+        backup_database_contents(source, &mut backup_connection)?;
+        verify_restorable_database(&backup_connection)
+    })();
+    if let Err(error) = result {
+        return Err(cleanup_database_error(
+            format!("Could not create the pre-restore safety backup: {error}"),
+            destination,
+        ));
+    }
+    Ok(())
+}
+
+fn restore_database_backup_data(
+    db: &Arc<Mutex<Connection>>,
+    backup_path: &Path,
+) -> Result<PathBuf, String> {
+    if !backup_path.is_absolute() || !backup_path.is_file() {
+        return Err("Choose an existing database backup file.".to_string());
+    }
+    let backup_path = fs::canonicalize(backup_path).map_err(db_error)?;
+    let mut current_connection = lock_db(db)?;
+    let current_path =
+        fs::canonicalize(database_file_path(&current_connection)?).map_err(db_error)?;
+    if current_path == backup_path {
+        return Err("The active database cannot be restored as its own backup.".to_string());
+    }
+
+    let backup_connection =
+        Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("Could not open the selected backup: {error}"))?;
+    verify_restorable_database(&backup_connection)?;
+
+    let safety_backup_path = unique_restore_backup_path(
+        current_path
+            .parent()
+            .ok_or_else(|| "The active database folder could not be determined.".to_string())?,
+    )?;
+    write_database_backup_file(&current_connection, &safety_backup_path)?;
+    let safety_connection =
+        Connection::open_with_flags(&safety_backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| {
+                format!(
+                    "The safety backup was written to {}, but could not be reopened: {error}",
+                    safety_backup_path.display()
+                )
+            })?;
+
+    let restore_result = backup_database_contents(&backup_connection, &mut current_connection)
+        .and_then(|()| verify_restorable_database(&current_connection))
+        .and_then(|()| verify_database_copy(&backup_connection, &current_connection));
+    if let Err(restore_error) = restore_result {
+        let recovery_result = backup_database_contents(&safety_connection, &mut current_connection)
+            .and_then(|()| verify_restorable_database(&current_connection))
+            .and_then(|()| verify_database_copy(&safety_connection, &current_connection));
+        return match recovery_result {
+            Ok(()) => Err(format!(
+                "Restore failed and the original database was recovered from {}: {restore_error}",
+                safety_backup_path.display()
+            )),
+            Err(recovery_error) => Err(format!(
+                "Restore failed: {restore_error}. Recovery from {} also failed: {recovery_error}",
+                safety_backup_path.display()
+            )),
+        };
+    }
+
+    Ok(safety_backup_path)
+}
+
 #[tauri::command]
 async fn export_database_backup(
     state: State<'_, AppState>,
@@ -781,6 +908,21 @@ async fn export_database_backup(
     tauri::async_runtime::spawn_blocking(move || write_database_backup(&db, &destination))
         .await
         .map_err(|error| format!("Database backup task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn restore_database_backup(
+    state: State<'_, AppState>,
+    backup_path: String,
+) -> Result<String, String> {
+    let db = Arc::clone(&state.db);
+    let backup_path = PathBuf::from(backup_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        restore_database_backup_data(&db, &backup_path)
+            .map(|safety_path| safety_path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|error| format!("Database restore task failed: {error}"))?
 }
 
 fn make_client() -> Result<Client, String> {
@@ -2233,6 +2375,7 @@ pub fn run() {
             set_active_deck,
             get_collection,
             export_database_backup,
+            restore_database_backup,
             get_decks,
             read_deck_file,
             write_deck_file,
@@ -2973,6 +3116,99 @@ mod tests {
         std::fs::remove_file(&path).expect("remove temporary backup file");
 
         assert_eq!(metadata, "saved to file");
+    }
+
+    #[test]
+    fn database_restore_replaces_data_and_keeps_a_safety_backup() {
+        let root = temporary_test_directory("restore");
+        let data_folder = root.join("data");
+        fs::create_dir_all(&data_folder).expect("create active data folder");
+        let database_path = data_folder.join(DATABASE_FILE_NAME);
+        let backup_path = root.join("incoming-backup.sqlite3");
+
+        let active_connection =
+            initialize_database(&database_path).expect("initialize active database");
+        active_connection
+            .execute(
+                "INSERT INTO collection_entries(scryfall_id, oracle_id, name, quantity)
+                 VALUES ('old-printing', 'old-oracle', 'Old Card', 3)",
+                [],
+            )
+            .expect("insert existing collection row");
+        let db = Arc::new(Mutex::new(active_connection));
+
+        let backup_connection = test_database();
+        let backup_database = backup_connection.lock().expect("backup database lock");
+        backup_database
+            .execute(
+                "INSERT INTO collection_entries(scryfall_id, oracle_id, name, quantity)
+                 VALUES ('new-printing', 'new-oracle', 'New Card', 1)",
+                [],
+            )
+            .expect("insert restored collection row");
+        backup_database
+            .pragma_update(None, "user_version", 3)
+            .expect("set backup schema version");
+        write_database_backup_file(&backup_database, &backup_path).expect("write selected backup");
+        drop(backup_database);
+
+        let safety_path =
+            restore_database_backup_data(&db, &backup_path).expect("restore selected backup");
+        let active = db.lock().expect("active database lock");
+        let active_name: String = active
+            .query_row("SELECT name FROM collection_entries", [], |row| row.get(0))
+            .expect("read restored collection");
+        let safety = Connection::open(&safety_path).expect("open automatic safety backup");
+        let safety_name: String = safety
+            .query_row("SELECT name FROM collection_entries", [], |row| row.get(0))
+            .expect("read pre-restore collection");
+
+        assert_eq!(active_name, "New Card");
+        assert_eq!(safety_name, "Old Card");
+        assert!(safety_path.is_file());
+
+        drop(safety);
+        drop(active);
+        drop(db);
+        drop(backup_connection);
+        fs::remove_dir_all(root).expect("remove temporary test directory");
+    }
+
+    #[test]
+    fn database_restore_rejects_unsupported_backup_without_changing_data() {
+        let root = temporary_test_directory("invalid-restore");
+        let data_folder = root.join("data");
+        fs::create_dir_all(&data_folder).expect("create active data folder");
+        let database_path = data_folder.join(DATABASE_FILE_NAME);
+        let invalid_backup_path = root.join("unsupported.sqlite3");
+
+        let active_connection =
+            initialize_database(&database_path).expect("initialize active database");
+        active_connection
+            .execute(
+                "INSERT INTO collection_entries(scryfall_id, oracle_id, name, quantity)
+                 VALUES ('old-printing', 'old-oracle', 'Old Card', 3)",
+                [],
+            )
+            .expect("insert existing collection row");
+        let db = Arc::new(Mutex::new(active_connection));
+        drop(Connection::open(&invalid_backup_path).expect("create unsupported database"));
+
+        let error = restore_database_backup_data(&db, &invalid_backup_path)
+            .expect_err("unsupported schema must be rejected");
+        let same_database_error = restore_database_backup_data(&db, &database_path)
+            .expect_err("active database cannot be restored as a backup");
+        let active = db.lock().expect("active database lock");
+        let active_name: String = active
+            .query_row("SELECT name FROM collection_entries", [], |row| row.get(0))
+            .expect("read unchanged collection");
+
+        assert!(error.contains("schema version 0"));
+        assert!(same_database_error.contains("cannot be restored as its own backup"));
+        assert_eq!(active_name, "Old Card");
+        drop(active);
+        drop(db);
+        fs::remove_dir_all(root).expect("remove temporary test directory");
     }
 
     #[test]

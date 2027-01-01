@@ -367,8 +367,8 @@ collection quantities and condition/finish details remain local.
   its own backup destination, and a file-backed test reopens the exported
   SQLite backup. Frontend tests/build, Rust formatting, 14 native tests (3
   live-network tests ignored), and a native Tauri development launch pass.
-- **Increment status:** backup export is implemented; restore, broader
-  accessibility/empty-state review, and install/package testing remain planned.
+- **Increment status:** backup export is implemented; broader
+  accessibility/empty-state review and install/package testing remain planned.
 
 ### Phase 4 implementation increment — Configurable storage and deck files (2026-12-30)
 
@@ -388,6 +388,20 @@ collection quantities and condition/finish details remain local.
 - Deck-file export remains a copy-on-save workflow; database backups are still
   unencrypted.
 
+### Phase 4 implementation increment — Database backup restore (2026-12-31)
+
+- Added restore from a selected SQLite backup. The app rejects invalid or
+  unsupported schema versions and refuses to restore the active database over
+  itself.
+- Restore replaces the collection, saved decks, and cached card/tag data only
+  after confirmation. Before applying the restore, the app writes a verified
+  safety backup beside the active database; failed restores attempt to recover
+  the original database from that safety copy.
+- Validation passed: 13 frontend tests, TypeScript production build, Rust
+  formatting, 18 native tests (3 live-network tests ignored). Focused native
+  tests cover successful replacement, safety-copy contents, unsupported
+  backups, and refusing to restore the active database.
+
 ## Risks and mitigations
 
 | Risk | Mitigation |
@@ -397,7 +411,7 @@ collection quantities and condition/finish details remain local.
 | Card name collisions or alternate printings complicate matching | Resolve to Scryfall IDs; use set/collector details when supplied; require review for ambiguous rows. |
 | Deck recommendations miss strategy-specific context | Keep the user in control; expose contributing tags and constraints; support manual exclusions/preferences later. |
 | Large bulk downloads or stale data create poor UX | Cache data, show last refresh and errors, validate downloads, and preserve the last good dataset. |
-| Local inventory loss | Add explicit database backup/export and safe migration/restore behavior before release. |
+| Local inventory loss | Provide explicit database backup/export, verified restore, and a pre-restore safety copy. |
 
 ## Decisions confirmed
 
