@@ -402,6 +402,14 @@ collection quantities and condition/finish details remain local.
   tests cover successful replacement, safety-copy contents, unsupported
   backups, and refusing to restore the active database.
 
+### Phase 4 implementation increment — Windows packaging workflow (2027-01-01)
+
+- Added a GitHub Actions workflow that runs frontend tests and builds the MSI
+  and NSIS Windows installers on a Windows x64 runner for pushes, pull requests,
+  and manual dispatches.
+- Installer artifacts are uploaded for 14 days. The first remote workflow run
+  and installation smoke test remain pending; installers are not code signed.
+
 ## Risks and mitigations
 
 | Risk | Mitigation |

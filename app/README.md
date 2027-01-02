@@ -19,6 +19,17 @@ This checkout is in WSL's Linux filesystem; frontend checks can run here, but
 Windows packaging requires a Windows environment. See the project proposal in
 `../plans/commander-collection-swap-planner.md`.
 
+## Windows package builds
+
+The GitHub Actions workflow `.github/workflows/windows-build.yml` runs the
+frontend tests and builds the Windows MSI and NSIS setup executable on a
+Windows runner. It runs on pushes, pull requests, and manual dispatches. To
+start a build, push the branch to GitHub or run **Windows build** from the
+repository's **Actions** tab. Download the
+`commander-collection-swap-planner-windows-x64` artifact from the completed
+workflow run; artifacts are retained for 14 days. The installer is not code
+signed, so Windows may show a SmartScreen warning.
+
 ## Commands
 
 From this directory:
